@@ -1,0 +1,320 @@
+// The opening cinematic of Story mode: a burning cargo plane comes in low over the island, belly-slides into the clearing, loses its tail,
+// and blows up. Everything is procedural (a modelled aircraft, a CPU particle cloud for fire / smoke / dust / sparks, flying debris, sound),
+// the camera is scripted in two shots and the player is frozen. Space / Enter / click skips it.
+import * as THREE from 'three';
+import { FX } from './fx.js';
+
+const V3 = THREE.Vector3;
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x)), lerp = (a, b, t) => a + (b - a) * t;
+const sstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const rr = (a, b) => a + Math.random() * (b - a);
+
+// ------------------------------------------------------------------ particles
+const VS = `attribute float aSize; attribute vec4 aCol; varying vec4 vCol; uniform float uPx;
+void main(){ vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * mv; gl_PointSize = clamp(aSize * uPx / max(0.5, -mv.z), 0.0, 900.0); vCol = aCol; }`;
+const FS = `varying vec4 vCol;
+void main(){ vec2 c = gl_PointCoord - 0.5; float d = length(c) * 2.0; if (d > 1.0) discard; float a = pow(1.0 - d, 1.35);
+  gl_FragColor = vec4(vCol.rgb, vCol.a * a);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`;
+
+class Cloud {
+  constructor(scene, n, additive) {
+    this.n = n; this.i = 0;
+    this.pos = new Float32Array(n * 3); this.size = new Float32Array(n); this.col = new Float32Array(n * 4);
+    this.vel = new Float32Array(n * 3); this.age = new Float32Array(n).fill(1e9); this.life = new Float32Array(n).fill(1);
+    this.s0 = new Float32Array(n); this.s1 = new Float32Array(n); this.a0 = new Float32Array(n); this.drag = new Float32Array(n); this.grav = new Float32Array(n);
+    this.c0 = new Float32Array(n * 3); this.c1 = new Float32Array(n * 3);
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3)); g.setAttribute('aSize', new THREE.BufferAttribute(this.size, 1)); g.setAttribute('aCol', new THREE.BufferAttribute(this.col, 4));
+    g.boundingSphere = new THREE.Sphere(new V3(), 1e5);
+    const m = new THREE.ShaderMaterial({ vertexShader: VS, fragmentShader: FS, transparent: true, depthWrite: false, fog: false, blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending, uniforms: { uPx: FX.pxScale } });
+    this.points = new THREE.Points(g, m); this.points.frustumCulled = false; this.points.renderOrder = 9; scene.add(this.points); this.geo = g;
+  }
+  emit(x, y, z, vx, vy, vz, o) {
+    const i = this.i; this.i = (this.i + 1) % this.n;
+    this.pos[i * 3] = x; this.pos[i * 3 + 1] = y; this.pos[i * 3 + 2] = z; this.vel[i * 3] = vx; this.vel[i * 3 + 1] = vy; this.vel[i * 3 + 2] = vz;
+    this.age[i] = 0; this.life[i] = o.life; this.s0[i] = o.s0; this.s1[i] = o.s1; this.a0[i] = o.a; this.drag[i] = o.drag || 0; this.grav[i] = o.grav || 0;
+    this.c0[i * 3] = o.c0[0]; this.c0[i * 3 + 1] = o.c0[1]; this.c0[i * 3 + 2] = o.c0[2]; this.c1[i * 3] = (o.c1 || o.c0)[0]; this.c1[i * 3 + 1] = (o.c1 || o.c0)[1]; this.c1[i * 3 + 2] = (o.c1 || o.c0)[2];
+  }
+  update(dt) {
+    for (let i = 0; i < this.n; i++) {
+      const a = this.age[i]; if (a > 1e8) continue;
+      const age = a + dt, L = this.life[i];
+      if (age >= L) { this.age[i] = 1e9; this.size[i] = 0; this.col[i * 4 + 3] = 0; continue; }
+      this.age[i] = age; const u = age / L, k = Math.exp(-this.drag[i] * dt);
+      this.vel[i * 3] *= k; this.vel[i * 3 + 2] *= k; this.vel[i * 3 + 1] = this.vel[i * 3 + 1] * k - this.grav[i] * dt;
+      this.pos[i * 3] += this.vel[i * 3] * dt; this.pos[i * 3 + 1] += this.vel[i * 3 + 1] * dt; this.pos[i * 3 + 2] += this.vel[i * 3 + 2] * dt;
+      this.size[i] = lerp(this.s0[i], this.s1[i], Math.sqrt(u));
+      for (let c = 0; c < 3; c++) this.col[i * 4 + c] = lerp(this.c0[i * 3 + c], this.c1[i * 3 + c], u);
+      this.col[i * 4 + 3] = this.a0[i] * Math.min(1, age / 0.1) * Math.pow(1 - u, 1.15);
+    }
+    this.geo.attributes.position.needsUpdate = true; this.geo.attributes.aSize.needsUpdate = true; this.geo.attributes.aCol.needsUpdate = true;
+  }
+  dispose(scene) { scene.remove(this.points); this.geo.dispose(); this.points.material.dispose(); }
+}
+
+// ------------------------------------------------------------------ the aeroplane (nose towards +z, up +y, 22 m fuselage like the wreck on the island)
+function buildPlane() {
+  const root = new THREE.Group(), bank = new THREE.Group(), tail = new THREE.Group(); root.add(bank); bank.add(tail);
+  const M = (c, r, m) => new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: m });
+  const paint = M(0xc9ced2, 0.5, 0.35), paintD = M(0x8f969c, 0.6, 0.4), stripe = M(0xd2501c, 0.55, 0.2), glass = M(0x0b1b26, 0.08, 0.85), black = M(0x1b1d1f, 0.8, 0.3), burnt = M(0x141211, 0.95, 0.1);
+  const add = (p, geo, mat, x, y, z, rx = 0, ry = 0, rz = 0) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.rotation.set(rx, ry, rz); p.add(m); return m; };
+  const cylZ = (r0, r1, len, seg = 20) => new THREE.CylinderGeometry(r0, r1, len, seg).rotateX(Math.PI / 2);
+  add(bank, cylZ(2.2, 2.2, 22, 24), paint, 0, 0, 0);
+  add(bank, new THREE.SphereGeometry(1, 20, 14).scale(2.2, 2.2, 3.7), paint, 0, 0, 11);
+  add(bank, cylZ(2.24, 2.24, 1.7, 24), stripe, 0, 0, 4.5); add(bank, cylZ(2.24, 2.24, 0.5, 24), stripe, 0, 0, 2.4);
+  add(bank, cylZ(2.21, 2.21, 14, 24), paintD, 0, -0.35, -3, 0, 0, 0).scale.set(1, 0.8, 1);
+  for (const s of [-1, 1]) {
+    add(bank, new THREE.BoxGeometry(1.1, 0.65, 0.1), glass, s * 0.62, 1.05, 13.1, -0.75, s * 0.3, 0);
+    for (let k = 0; k < 4; k++) add(bank, new THREE.BoxGeometry(0.06, 0.34, 0.5), glass, s * 2.17, 0.7, 2.4 + k * 2.4);
+    add(bank, new THREE.BoxGeometry(0.06, 0.4, 0.55), glass, s * 2.0, 0.75, 12.0, 0, s * 0.5, 0);
+    // wings (a little dihedral), wing-root fairings
+    add(bank, new THREE.BoxGeometry(19.5, 0.5, 5.8), paint, s * 10.6, 1.75, 2.5, 0, 0, -s * 0.04);
+    add(bank, new THREE.SphereGeometry(1, 12, 8).scale(1.4, 1.25, 4.2), paintD, s * 2.7, -1.0, 0.0);
+  }
+  add(bank, new THREE.BoxGeometry(5, 0.6, 7), paint, 0, 1.9, 2.5);
+  // four turbo-props: the outer engine on the +x side is on fire, the next one is smoking
+  const props = [], eng = [];
+  for (const x of [-13.5, -6.5, 6.5, 13.5]) {
+    const g = new THREE.Group(); g.position.set(x, 0.55, 4.6); bank.add(g);
+    const burning = x === 13.5, hurt = x === 6.5;
+    add(g, cylZ(0.72, 0.78, 5.2, 14), burning ? burnt : paintD, 0, 0, 0); add(g, new THREE.TorusGeometry(0.74, 0.1, 8, 16), black, 0, 0, 2.6);
+    add(g, new THREE.ConeGeometry(0.32, 1.0, 10).rotateX(Math.PI / 2), black, 0, 0, 3.3);
+    add(g, new THREE.BoxGeometry(0.5, 0.75, 4.2), paintD, 0, 0.85, -0.6);
+    const pr = new THREE.Group(); pr.position.z = 3.0; g.add(pr);
+    if (!burning) {
+      for (let b = 0; b < 4; b++) { const bl = add(pr, new THREE.BoxGeometry(0.26, 4.4, 0.07), black, 0, 0, 0); bl.rotation.z = b * Math.PI / 2 + 0.3; }
+      add(pr, new THREE.CircleGeometry(2.2, 24), new THREE.MeshBasicMaterial({ color: 0x1b1d1f, transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false }), 0, 0, 0.05);
+      props.push({ g: pr, rate: hurt ? 12 : 55, ph: Math.random() * 6 });
+    } else { for (let b = 0; b < 2; b++) { const bl = add(pr, new THREE.BoxGeometry(0.26, 1.7, 0.07), black, 0, 0.8, 0); bl.rotation.z = b * 2.2 + 0.9; } props.push({ g: pr, rate: 3, ph: 0 }); }
+    eng.push({ x, g, burning, hurt });
+  }
+  // tail assembly: breaks off during the slide
+  tail.position.set(0, 0, -11);
+  add(tail, cylZ(2.2, 0.55, 12, 20), paint, 0, 0.55, -6, 0.1, 0, 0);
+  add(tail, new THREE.BoxGeometry(0.5, 7, 4.8), paint, 0, 4.5, -8.6, -0.34, 0, 0); add(tail, new THREE.BoxGeometry(0.52, 2.2, 3.2), stripe, 0, 7.6, -9.6, -0.34, 0, 0);
+  add(tail, new THREE.BoxGeometry(14, 0.35, 3.4), paint, 0, 8.1, -10.5);
+  add(tail, new THREE.BoxGeometry(5.0, 0.4, 3.0), paintD, 0, 0.5, -3.6);
+  root.traverse((o) => { o.frustumCulled = false; });
+  return { root, bank, tail, props, eng };
+}
+
+// ------------------------------------------------------------------ the cinematic
+export function makeCrash(game, { yawFix = 0 } = {}) {
+  const { scene, camera, player, audio, sky, pool, groundH } = game;
+  const $ = (id) => document.getElementById(id);
+  const out = { active: false };
+  let S = null;   // per-run state
+
+  function treesAt(x, z) { return game.grid && game.grid.countTrees ? game.grid.countTrees(x, z, 14) : 0; }
+
+  out.play = ({ site, startLoc, onDone }) => {
+    if (out.active) return;
+    out.active = true;
+    const C = new V3(site.x, 0, site.z), yaw = (site.yaw || 0) + yawFix, D = new V3(Math.cos(yaw), 0, Math.sin(yaw)), N = new V3(-D.z, 0, D.x);
+    const gC = groundH(C.x, C.z); C.y = gC;
+    const gOf = (s) => Math.max(0, groundH(C.x + D.x * s, C.z + D.z * s));
+    const P = (s) => new V3(C.x + D.x * s, 0, C.z + D.z * s);
+    const V0 = 82, S0 = -900, STD = -130, SL = 130, ACC = V0 * V0 / (2 * SL), T_TD = (STD - S0) / V0, T_SL = V0 / ACC, T_STOP = T_TD + T_SL, T_CUT = 9.0, T_EXP = T_STOP + 0.35, T_FADE = T_EXP + 5.2, T_END = T_FADE + 1.7;
+    // camera spots: pick the side with fewer trees
+    const pickSide = (a, b, hh) => { const p1 = P(a).addScaledVector(N, hh), p2 = P(a).addScaledVector(N, -hh); return treesAt(p1.x, p1.z) <= treesAt(p2.x, p2.z) ? 1 : -1; };
+    const sideA = pickSide(-400, 0, 170), sideB = -sideA;
+    const camA = P(-400).addScaledVector(N, 170 * sideA), camB = P(-36).addScaledVector(N, 34 * sideB);
+    camA.y = groundH(camA.x, camA.z) + 4.5; camB.y = groundH(camB.x, camB.z) + 1.9;
+    const plane = buildPlane(); scene.add(plane.root);
+    const smoke = new Cloud(scene, 1500, false), fire = new Cloud(scene, 900, true);
+    const wreck = scene.getObjectByName('plane'); if (wreck) wreck.visible = false;
+    const debris = [];
+    const dbMats = [new THREE.MeshStandardMaterial({ color: 0xc9ced2, roughness: 0.55, metalness: 0.4 }), new THREE.MeshStandardMaterial({ color: 0x8f969c, roughness: 0.6, metalness: 0.4 }), new THREE.MeshStandardMaterial({ color: 0x1b1d1f, roughness: 0.9 }), new THREE.MeshStandardMaterial({ color: 0xd2501c, roughness: 0.6 })];
+    const lightFire = pool.add(0xff8a3c, 110, 1.4, plane.root, 13.5, 1.0, 0), lightBoom = pool.add(0xff9a48, 260, 1.15, null, C.x, gC + 8, C.z);
+    lightBoom.obj.position.set(C.x, gC + 8, C.z); lightBoom.dynamic = true;
+    const hint = document.createElement('div'); hint.textContent = 'Space  skip';
+    hint.style.cssText = 'position:fixed;right:22px;bottom:16px;z-index:36;color:#fff;opacity:.55;font:600 12px system-ui,sans-serif;letter-spacing:.14em;text-transform:uppercase;pointer-events:none';
+    document.body.appendChild(hint);
+    document.body.classList.add('cine'); { const b = $('bars'); b && b.classList.add('on'); }
+    sky.setHours(17.5); sky.setWeather(0.45); sky.wxT = 200;
+    player.cine = true; game.cine = true; if (player.keys) player.keys.clear();
+    const fade = $('fade'); if (fade) { fade.classList.add('on'); setTimeout(() => fade.classList.remove('on'), 120); }
+    S = { t: 0, plane, smoke, fire, debris, tailOff: null, shake: 0, exploded: false, small: false, cut: false, look: new V3(), nextRoar: 0, nextScr: 0, spt: 0, sputT: [3.2, 5.6, 7.3, 9.1], hint, fading: false, wreck, lightFire, lightBoom, done: false, onDone, dbMats, C, D, N, camA, camB, startLoc, flash: 0, finished: false };
+    const skip = (e) => { if (e.type === 'keydown' && e.code !== 'Space' && e.code !== 'Enter') return; if (e.type === 'keydown') e.preventDefault(); finish(); };
+    S.skip = skip; window.addEventListener('keydown', skip, true); window.addEventListener('mousedown', skip, true);
+    S.look.copy(P(S0)); S.look.y = gC + 190;
+    S.gOf = gOf; S.P = P; S.V0 = V0; S.S0 = S0; S.STD = STD; S.ACC = ACC; S.T_TD = T_TD; S.T_SL = T_SL; S.T_STOP = T_STOP; S.T_CUT = T_CUT; S.T_EXP = T_EXP; S.T_FADE = T_FADE; S.T_END = T_END; S.gC = gC;
+    audio.alarm && audio.alarm();
+  };
+
+  function planeState(t) {
+    const { S0, STD, V0, ACC, T_TD, T_SL } = S;
+    let s, v;
+    if (t < T_TD) { s = S0 + V0 * t; v = V0; } else { const u = Math.min(t - T_TD, T_SL); s = STD + V0 * u - 0.5 * ACC * u * u; v = Math.max(0, V0 - ACC * u); if (u >= T_SL) s = 0; }
+    return { s, v };
+  }
+  function heightAt(s) {
+    const { STD, gC, gOf } = S;
+    if (s >= STD) return gOf(s) + 1.55;
+    const glide = gC + 4 + Math.max(0, -s - 130) * 0.2, clear = 3 + 14 * clamp((STD - s) / 200, 0, 1);
+    return Math.max(glide, gOf(s) + clear);
+  }
+
+  const POOF = { life: 6.5, s0: 2.0, s1: 11, a: 0.85, drag: 0.15, grav: -1.6, c0: [0.07, 0.07, 0.075], c1: [0.24, 0.24, 0.26] };
+  function burst(cloud, n, x, y, z, speed, o, up = 0) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2, el = Math.acos(rr(-0.4, 1)), sp = speed * rr(0.3, 1);
+      cloud.emit(x + rr(-1, 1), y + rr(0, 1), z + rr(-1, 1), Math.sin(el) * Math.cos(a) * sp, Math.cos(el) * sp + up, Math.sin(el) * Math.sin(a) * sp, { ...o, life: o.life * rr(0.7, 1.3), s0: o.s0 * rr(0.7, 1.3), s1: o.s1 * rr(0.7, 1.3) });
+    }
+  }
+  function spawnDebris(n, x, y, z, vx, vz, spread, up) {
+    for (let i = 0; i < n; i++) {
+      const w = rr(0.5, 2.6), h = rr(0.08, 0.5), d = rr(0.5, 2.2), m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), S.dbMats[(Math.random() * 4) | 0]);
+      m.position.set(x + rr(-2, 2), y + rr(0, 2), z + rr(-2, 2)); m.rotation.set(rr(0, 6), rr(0, 6), rr(0, 6)); m.frustumCulled = false; scene.add(m);
+      const a = Math.random() * Math.PI * 2, sp = spread * rr(0.3, 1);
+      S.debris.push({ m, v: new V3(vx + Math.cos(a) * sp, rr(0.4, 1) * up, vz + Math.sin(a) * sp), w: new V3(rr(-5, 5), rr(-5, 5), rr(-5, 5)), rest: false });
+    }
+  }
+
+  out.update = (dt) => {
+    if (!out.active || !S || S.finished) return;
+    dt = Math.min(dt, 0.05); if (dt <= 0) return;
+    try { step(dt); } catch (e) { console.error(e); finish(); }
+  };
+
+  function step(dt) {
+    S.t += dt; const t = S.t, { D, N, C, plane, smoke, fire } = S;
+    const { s, v } = planeState(t), pos = S.P(s), y = heightAt(s), ahead = planeState(t + 0.18), yA = heightAt(ahead.s), pitchUp = Math.atan2(yA - y, Math.max(1, ahead.s - s));
+    const afterTD = t > S.T_TD, uSl = Math.max(0, t - S.T_TD);
+    // ---- the aircraft
+    plane.root.position.set(pos.x, y, pos.z);
+    plane.root.rotation.order = 'YXZ'; plane.root.rotation.y = Math.atan2(D.x, D.z);
+    const flare = 0.11 * sstep(S.STD - 60, S.STD - 4, s) * (afterTD ? Math.max(0, 1 - uSl * 1.3) : 1);
+    plane.root.rotation.x = -(pitchUp * (afterTD ? 0 : 1) + flare) + (afterTD ? 0.015 * Math.sin(uSl * 9) : 0.045 + 0.03 * Math.sin(t * 1.1));
+    const bankA = lerp(0.04, 0.3, sstep(0, 8, t)) * (1 - sstep(S.STD - 150, S.STD - 8, s)) + 0.015 * Math.sin(t * 2.3) + (afterTD ? 0.09 * Math.sin(uSl * 6) * Math.max(0, 1 - uSl / S.T_SL) : 0);
+    plane.bank.rotation.z = bankA;
+    for (const p of plane.props) { p.ph += dt * p.rate * (afterTD ? Math.max(0.08, 1 - uSl * 0.8) : 1); p.g.rotation.z = p.ph; }
+    if (s >= 0 && !S.exploded && t > S.T_STOP) plane.root.position.set(C.x, y, C.z);
+    // ---- fire and smoke from the engines while it is flying (and until it blows)
+    const wp = new V3();
+    if (!S.exploded) {
+      plane.eng.forEach((e) => {
+        if (!e.burning && !e.hurt) return;
+        e.g.updateWorldMatrix(true, false); wp.set(0, 0, -2.4).applyMatrix4(e.g.matrixWorld);
+        const pv = e.prev || (e.prev = wp.clone()), px0 = pv.x, py0 = pv.y, pz0 = pv.z, wx = wp.x, wy = wp.y, wz = wp.z; pv.copy(wp);
+        const rate = (e.burning ? 170 : 70) * (afterTD ? 1.6 : 1), nn = Math.floor(rate * dt + Math.random());
+        for (let i = 0; i < nn; i++) { const f = Math.random(); wp.set(lerp(px0, wx, f), lerp(py0, wy, f), lerp(pz0, wz, f)); smoke.emit(wp.x + rr(-0.3, 0.3), wp.y + rr(-0.2, 0.3), wp.z + rr(-0.3, 0.3), rr(-0.8, 0.8) - D.x * v * 0.04, rr(0.5, 2.2), rr(-0.8, 0.8) - D.z * v * 0.04,
+          e.burning ? { ...POOF, s0: 3.2, s1: 16, life: rr(5, 8.5), a: 0.9 } : { life: 5, s0: 1.8, s1: 9.5, a: 0.55, drag: 0.2, grav: -1.2, c0: [0.5, 0.5, 0.52], c1: [0.62, 0.62, 0.64] }); }
+        wp.set(wx, wy, wz);
+        if (e.burning) {
+          const nf = Math.floor(150 * dt * (afterTD ? 1.8 : 1) + Math.random());
+          for (let i = 0; i < nf; i++) { const f = Math.random(); fire.emit(lerp(px0, wx, f) + rr(-0.35, 0.35), lerp(py0, wy, f) + rr(-0.35, 0.35), lerp(pz0, wz, f) + rr(-0.35, 0.35), -D.x * v * 0.5 + rr(-1.2, 1.2), rr(-0.3, 2.2), -D.z * v * 0.5 + rr(-1.2, 1.2), { life: rr(0.35, 0.7), s0: 2.2, s1: 0.4, a: 0.32, drag: 1.4, c0: [1.0, 0.5, 0.12], c1: [0.7, 0.07, 0.0] }); }
+        }
+      });
+      S.lightFire.intensity = (afterTD ? 90 : 60) * (0.75 + 0.25 * Math.sin(t * 31) * Math.sin(t * 13));
+    } else S.lightFire.intensity = 0;
+    // ---- touching down: dust, sparks, panels flying off, the tail snapping away
+    if (afterTD && v > 0.5 && !S.exploded) {
+      const nd = Math.floor((260 * (v / S.V0) + 60) * dt + Math.random());
+      for (let i = 0; i < nd; i++) {
+        const sd = rr(-10, 10), lat = rr(-5, 5), gy = groundH(pos.x + D.x * sd + N.x * lat, pos.z + D.z * sd + N.z * lat);
+        const side = Math.sign(lat) || 1;
+        smoke.emit(pos.x + D.x * sd + N.x * lat, gy + 0.4, pos.z + D.z * sd + N.z * lat, N.x * side * rr(2, 9) - D.x * v * 0.12, rr(2, 8), N.z * side * rr(2, 9) - D.z * v * 0.12, { life: rr(2.4, 4.2), s0: 3, s1: 16, a: 0.6, drag: 0.7, grav: 1.2, c0: [0.5, 0.42, 0.3], c1: [0.44, 0.4, 0.34] });
+      }
+      const ns = Math.floor(200 * (v / S.V0) * dt + Math.random());
+      for (let i = 0; i < ns; i++) { const sd = rr(-8, 11), lat = rr(-3, 3); fire.emit(pos.x + D.x * sd + N.x * lat, y - 1.4, pos.z + D.z * sd + N.z * lat, -D.x * v * 0.2 + rr(-5, 5), rr(2, 9), -D.z * v * 0.2 + rr(-5, 5), { life: rr(0.3, 0.8), s0: 0.4, s1: 0.1, a: 0.9, drag: 0.3, grav: 9, c0: [1, 0.8, 0.4], c1: [1, 0.3, 0.05] }); }
+      if (t > S.nextScr) { audio.scrape && audio.scrape(clamp(v / 60, 0.2, 1.3), 0); S.nextScr = t + 0.28; }
+      if (!S.hit1) { S.hit1 = true; S.shake = 0.5; audio.thud && audio.thud(1.3); audio.crash && audio.crash(1.2); spawnDebris(10, pos.x, y - 1, pos.z, D.x * v * 0.6, D.z * v * 0.6, 8, 8); }
+      if (!S.tailOff && uSl > 0.95) {
+        S.tailOff = { v: new V3(D.x * v * 0.85 + rr(-2, 2), 5, D.z * v * 0.85 + rr(-2, 2)), w: new V3(rr(-0.8, 0.8), rr(-1.2, 1.2), rr(-2, 2)) }; scene.attach(plane.tail); S.shake = Math.max(S.shake, 0.55);
+        audio.crash && audio.crash(1.4); spawnDebris(8, plane.tail.position.x, plane.tail.position.y, plane.tail.position.z, D.x * v * 0.7, D.z * v * 0.7, 6, 7);
+      }
+    }
+    if (S.tailOff) {
+      const tl = plane.tail, o = S.tailOff; tl.position.addScaledVector(o.v, dt); o.v.y -= 9.8 * dt; tl.rotation.x += o.w.x * dt; tl.rotation.y += o.w.y * dt; tl.rotation.z += o.w.z * dt;
+      const gy = groundH(tl.position.x, tl.position.z) + 1.4;
+      if (tl.position.y < gy) { tl.position.y = gy; o.v.y = Math.abs(o.v.y) * 0.25; o.v.x *= 0.9; o.v.z *= 0.9; o.w.multiplyScalar(0.8); if (Math.hypot(o.v.x, o.v.z) > 6) { for (let i = 0; i < 4; i++) smoke.emit(tl.position.x, gy, tl.position.z, rr(-3, 3), rr(1, 5), rr(-3, 3), { life: 2.6, s0: 2, s1: 9, a: 0.5, drag: 0.8, c0: [0.5, 0.42, 0.3] }); } }
+    }
+    // ---- the small fire flash as the fuel lines go, then the big explosion once it has stopped
+    if (!S.small && afterTD && uSl > 1.8) { S.small = true; burst(fire, 40, pos.x, y + 1, pos.z, 12, { life: 0.9, s0: 4, s1: 9, a: 0.3, drag: 1.6, c0: [1, 0.55, 0.14], c1: [0.7, 0.1, 0.02] }, 2); S.shake = Math.max(S.shake, 0.4); audio.explosion && audio.explosion(0.5, 0); }
+    if (!S.exploded && t >= S.T_EXP) {
+      S.exploded = true; S.flash = 0.8; S.shake = 1.2; plane.root.visible = false; if (S.tail0) S.tail0 = 0;
+      const ex = C.x, ez = C.z, ey = S.gC + 1;
+      burst(fire, 160, ex, ey + 1, ez, 16, { life: 1.6, s0: 6, s1: 20, a: 0.34, drag: 1.1, c0: [1, 0.55, 0.14], c1: [0.7, 0.08, 0.0] }, 6);
+      burst(fire, 70, ex, ey + 1, ez, 34, { life: 0.9, s0: 1.2, s1: 0.3, a: 0.8, drag: 0.5, grav: 8, c0: [1, 0.8, 0.4], c1: [1, 0.3, 0.05] }, 14);
+      burst(smoke, 200, ex, ey + 2, ez, 12, { life: 8, s0: 8, s1: 38, a: 0.95, drag: 0.35, grav: -3.5, c0: [0.04, 0.04, 0.045], c1: [0.24, 0.24, 0.25] }, 9);
+      for (let i = 0; i < 90; i++) { const a = Math.random() * Math.PI * 2, sp = rr(24, 48); smoke.emit(ex + Math.cos(a) * 3, ey, ez + Math.sin(a) * 3, Math.cos(a) * sp, rr(0, 3), Math.sin(a) * sp, { life: rr(2, 3.6), s0: 5, s1: 24, a: 0.6, drag: 2.0, grav: 0, c0: [0.5, 0.42, 0.3], c1: [0.46, 0.41, 0.34] }); }
+      spawnDebris(36, ex, ey, ez, 0, 0, 32, 30);
+      audio.explosion && audio.explosion(1.5, 0); audio.thud && audio.thud(1.4); S.nextRoar = 1e9;
+      if (S.wreck) S.wreck.visible = true;
+    }
+    if (S.exploded) {
+      const te = t - S.T_EXP, lvl = Math.max(0, 1 - te / 7);
+      S.lightBoom.intensity = (600 * Math.pow(Math.max(0, 1 - te / 3.5), 1.5) + 70 * lvl) * (0.85 + 0.15 * Math.sin(te * 37));
+      const nf = Math.floor((70 * lvl + 10) * dt + Math.random()), ns2 = Math.floor(40 * dt + Math.random());
+      for (let i = 0; i < nf; i++) fire.emit(C.x + rr(-9, 9), S.gC + rr(0.5, 2.5), C.z + rr(-9, 9), rr(-1, 1), rr(2, 6), rr(-1, 1), { life: rr(0.5, 1.2), s0: rr(3, 5), s1: 0.8, a: 0.3, drag: 0.4, c0: [1, 0.5, 0.14], c1: [0.7, 0.08, 0.0] });
+      for (let i = 0; i < ns2; i++) smoke.emit(C.x + rr(-8, 8), S.gC + rr(2, 4), C.z + rr(-8, 8), rr(-0.6, 0.6) + 0.8, rr(5, 9), rr(-0.6, 0.6), { life: rr(7, 11), s0: 4, s1: 20, a: 0.85, drag: 0.1, grav: -0.2, c0: [0.05, 0.05, 0.055], c1: [0.26, 0.26, 0.28] });
+    }
+    // ---- debris
+    for (const d of S.debris) {
+      if (d.rest) continue;
+      d.m.position.addScaledVector(d.v, dt); d.v.y -= 9.8 * dt; d.m.rotation.x += d.w.x * dt; d.m.rotation.y += d.w.y * dt; d.m.rotation.z += d.w.z * dt;
+      const gy = groundH(d.m.position.x, d.m.position.z) + 0.15;
+      if (d.m.position.y < gy) { d.m.position.y = gy; d.v.y = Math.abs(d.v.y) * 0.3; d.v.x *= 0.7; d.v.z *= 0.7; d.w.multiplyScalar(0.6); if (d.v.length() < 1.5) d.rest = true; }
+    }
+    smoke.update(dt); fire.update(dt);
+    // ---- audio: a thundering engine that coughs; louder the closer it is
+    const cam = t < S.T_CUT ? S.camA : S.camB, dist = Math.hypot(cam.x - pos.x, cam.z - pos.z, cam.y - y);
+    if (t >= S.nextRoar && !S.exploded) {
+      S.nextRoar = t + 0.32; const rel = new V3(pos.x - cam.x, 0, pos.z - cam.z).normalize(), rgt = new V3(Math.cos(S.camYaw || 0), 0, -Math.sin(S.camYaw || 0));
+      audio.planeRoar && audio.planeRoar(clamp(1.7 - dist / 520, 0.12, 1.5) * (afterTD ? 0.5 : 1), clamp(rel.dot(rgt), -0.9, 0.9));
+    }
+    if (S.sputT.length && t > S.sputT[0]) { S.sputT.shift(); audio.sputter && audio.sputter(0); }
+    // ---- camera: shot A (a long lens from the ground, following it in), cut, shot B (low, close, it slides past) and the explosion
+    S.shake = Math.max(0, S.shake - dt * (S.exploded ? 0.5 : 1.1));
+    if (t >= S.T_CUT && !S.cut) {
+      S.cut = true; S.look.copy(S.camB).addScaledVector(D, -60); S.look.y = y;
+      game.forceTerrain = 1; for (const f of game.fields) f.update(S.camB.x, S.camB.z, true);
+    }
+    const target = new V3(plane.root.position.x, plane.root.position.y + 1.2, plane.root.position.z);
+    if (S.exploded) { target.set(C.x, S.gC + 9 + 4 * Math.min(1, (t - S.T_EXP) / 2), C.z); }
+    S.look.lerp(target, 1 - Math.exp(-dt * (S.cut ? (S.exploded ? 2.2 : 9) : 5.5)));
+    const camPos = S.cut ? S.camB : S.camA;
+    if (S.cut && S.exploded) { const away = new V3(S.camB.x - C.x, 0, S.camB.z - C.z).normalize(); S.camB.addScaledVector(away, 2.4 * dt); }
+    camPos.y = Math.max(camPos.y, groundH(camPos.x, camPos.z) + 1.5);
+    const hand = S.shake, sx = (Math.random() - 0.5) * hand * 0.55, sy = (Math.random() - 0.5) * hand * 0.35;
+    camera.position.set(camPos.x + sx, camPos.y + sy + (S.cut ? 0 : 0.03 * Math.sin(t * 1.7)), camPos.z + sx);
+    camera.lookAt(S.look);
+    S.camYaw = Math.atan2(-(S.look.x - camPos.x), -(S.look.z - camPos.z));
+    camera.rotateZ((Math.random() - 0.5) * hand * 0.05 + 0.002 * Math.sin(t * 1.3));
+    const fov = S.cut ? lerp(40, 62, sstep(S.T_CUT, S.T_TD + 1.4, t)) * (S.exploded ? 0.92 : 1) : lerp(34, 24, sstep(0, S.T_CUT, t));
+    if (Math.abs(camera.fov - fov) > 0.05) { camera.fov = fov; camera.updateProjectionMatrix(); }
+    // the world streams around the camera, not around the (frozen) player
+    player.pos.set(camera.position.x, camera.position.y, camera.position.z); player.vel && player.vel.set(0, 0, 0);
+    // ---- flash, fade, end
+    const fl = $('flash'); if (fl) { S.flash = Math.max(0, S.flash - dt * 2.4); fl.style.opacity = String(S.flash * 0.85); }
+    if (t >= S.T_FADE && !S.fading) { S.fading = true; const f = $('fade'); f && f.classList.add('on'); game.ui && game.ui.say && game.ui.say('Hours later…', 3600, 'nar'); }
+    if (t >= S.T_END) finish();
+  }
+
+  function finish() {
+    if (!S || S.finished) return; S.finished = true;
+    window.removeEventListener('keydown', S.skip, true); window.removeEventListener('mousedown', S.skip, true);
+    const f = $('fade'); if (f) f.classList.add('on');
+    const fl = $('flash'); if (fl) fl.style.opacity = '0';
+    S.hint.remove();
+    scene.remove(S.plane.root); if (S.tailOff) scene.remove(S.plane.tail);
+    S.smoke.dispose(scene); S.fire.dispose(scene);
+    for (const d of S.debris) { scene.remove(d.m); d.m.geometry.dispose(); }
+    S.dbMats.forEach((m) => m.dispose());
+    pool.remove(S.lightFire); pool.remove(S.lightBoom);
+    if (S.wreck) S.wreck.visible = true;
+    document.body.classList.remove('cine'); { const b = $('bars'); b && b.classList.remove('on'); }
+    player.cine = false; game.cine = false;
+    const od = S.onDone; S = null; out.active = false;
+    camera.fov = player.baseFov || 72; camera.updateProjectionMatrix();
+    sky.setHours(7.4); sky.setWeather(0.4); sky.wxT = 80;
+    if (od) od();
+    setTimeout(() => { const ff = $('fade'); ff && ff.classList.remove('on'); }, 250);
+  }
+  out.skip = finish; out.time = () => (S ? S.t : -1);
+  return out;
+}

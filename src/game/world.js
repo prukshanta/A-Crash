@@ -1,0 +1,547 @@
+// Procedural island: heightmap, lakes, points of interest, biome control map.
+import { mulberry32, smoothstep, lerp, clamp, fbm, fbmErode, ridged, vnoise, hash2 } from './noise.js';
+import { planChain, bestCands, segDist } from './layout.js';
+
+export const S = 1920;            // world size (m): two compact islands side by side (Verdant Isle in the west, the dinosaur world in the east)
+export const CELL = 2;            // heightmap cell size (m)
+export const W = S / CELL + 1;    // samples per side (961)
+export const HALF = S / 2;
+export const MAIN = { x: -470, z: 0, R: 330 };     // main island centre / radius
+export const DINO = { x: 470, z: 0, R: 285 };      // dinosaur island centre / radius
+const U = 0.5;                                      // main island scale relative to the original layout
+const V = 0.8;                                      // dinosaur island scale
+export const SEA = 0;
+
+const yieldUI = () => new Promise((r) => setTimeout(r, 0));
+
+export const world = {
+  S, W, CELL, HALF,
+  heights: new Float32Array(W * W),
+  ctrl: new Uint8Array(W * W * 4),   // R forest, G grass density, B dirt/path, A flowers
+  lakes: [],
+  pois: {},
+  groves: [],                        // {x,z,r,hole}: dense hand-placed forest pockets
+  clearZones: [],                    // {x,z,r} where vegetation is cleared
+  extras: [],                        // extra ruins / buildings {id,kind,name,dim,x,z,y,yaw,R}
+  paths: [],                         // polylines
+  volcanoes: [],                     // {x,z,Rb,Rr,Rl,rimH,b0,lavaY,flows:[[x,z]...]}
+  dino: {},                          // dinosaur island landmarks
+};
+
+// ------------------------------------------------------------------ raw terrain
+function mainHeight(X, Z) {
+  const x = (X - MAIN.x) / U, z = (Z - MAIN.z) / U;      // original island coordinates
+  const wx = x + (fbm(x * 0.0016 + 3.1, z * 0.0016 + 7.7, 3, 11) - 0.5) * 460;
+  const wz = z + (fbm(x * 0.0016 - 9.2, z * 0.0016 + 1.3, 3, 12) - 0.5) * 460;
+  const r = Math.hypot(wx, wz) / 1024;
+  const coastN = (fbm(x * 0.0048, z * 0.0048, 3, 13) - 0.5) * 0.2;
+  const d = r + coastN;
+  const I = smoothstep(0.9, 0.34, d);
+  const hills = fbmErode(x * 0.0026, z * 0.0026, 6, 21);                  // ~0..0.55
+  const mNoise = fbm(x * 0.0012 + 40, z * 0.0012 - 20, 4, 31);
+  const mc = Math.exp(-(((x + 260) ** 2) + ((z + 330) ** 2)) / (560 * 560));
+  const mc2 = Math.exp(-(((x - 420) ** 2) + ((z + 120) ** 2)) / (330 * 330));
+  const mMask = smoothstep(0.32, 0.8, Math.max(mc, mc2 * 0.7) * 1.1 + (mNoise - 0.5) * 0.7);
+  const mt = ridged(x * 0.0021, z * 0.0021, 7, 41);
+  const rolling = (fbm(X * 0.012, Z * 0.012, 3, 51) - 0.5) * 5;
+  const land = 9 + hills * 36 + rolling * 0.8 + mMask * mt * 150;
+  let h = -34 + I * (land + 34);
+  const f = 0.5 + 0.5 * smoothstep(0, 9, Math.abs(h));     // gentler shores
+  if (Math.abs(h) < 9) h *= f;
+  return h;
+}
+function dinoHeight(X, Z) {
+  const lx = X - DINO.x, lz = Z - DINO.z;
+  const wx = lx + (fbm(X * 0.003 + 11, Z * 0.003 + 5, 3, 111) - 0.5) * 230 * V;
+  const wz = lz + (fbm(X * 0.003 - 4, Z * 0.003 + 19, 3, 112) - 0.5) * 230 * V;
+  const d = Math.hypot(wx, wz) / (470 * V) + (fbm(X * 0.0055, Z * 0.0055, 3, 113) - 0.5) * 0.16;
+  const I = smoothstep(1.0, 0.42, d);
+  const hills = fbmErode(X * 0.0036, Z * 0.0036, 5, 121);
+  const mc = Math.exp(-(((lx - 150 * V) ** 2) + ((lz + 130 * V) ** 2)) / ((190 * V) ** 2));
+  const mt = ridged(X * 0.0026, Z * 0.0026, 6, 141);
+  const rolling = (fbm(X * 0.014, Z * 0.014, 3, 151) - 0.5) * 5;
+  const land = 8 + hills * 42 + rolling + mc * mt * 150;
+  let h = -34 + I * (land + 34);
+  const f = 0.5 + 0.5 * smoothstep(0, 9, Math.abs(h));
+  if (Math.abs(h) < 9) h *= f;
+  return h;
+}
+function baseHeight(x, z) {
+  if (Math.hypot(x - MAIN.x, z - MAIN.z) < 540) return mainHeight(x, z);
+  if (Math.hypot(x - DINO.x, z - DINO.z) < 450) return dinoHeight(x, z);
+  return -34;
+}
+
+// ---- layout of the hidden cave (local frame: u runs into the hillside, v is lateral; floor y = 0)
+export const CAVE_LEN = 44;
+export function caveShape(u) {
+  const sm = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+  const v = 5.5 * sm(8, 26, u) - 1.2 * Math.sin(u * 0.21) * sm(2, 8, u);
+  const s = Math.sqrt(Math.max(0, 1 - ((u - 34) / 10) ** 2)), inCh = u > 24 ? s : 0;
+  const wCor = (2.1 + 0.35 * Math.sin(u * 0.55) * sm(2, 6, u)) * (1 - sm(30, 36, u)), hCor = (3.5 + 0.35 * Math.sin(u * 0.4 + 1)) * (1 - 0.0 * u);
+  const w = Math.max(wCor, 8.9 * inCh), hh = Math.max(hCor * (1 - sm(30, 36, u)), 7.2 * inCh);
+  return { v, w, h: hh };
+}
+function flatten(hm, cx, cz, h0, r1, r2) {
+  const i0 = Math.max(0, Math.floor((cx - r2 + HALF) / CELL)), i1 = Math.min(W - 1, Math.ceil((cx + r2 + HALF) / CELL));
+  const j0 = Math.max(0, Math.floor((cz - r2 + HALF) / CELL)), j1 = Math.min(W - 1, Math.ceil((cz + r2 + HALF) / CELL));
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+    const x = i * CELL - HALF, z = j * CELL - HALF;
+    const d = Math.hypot(x - cx, z - cz);
+    if (d > r2) continue;
+    const w = 1 - smoothstep(r1, r2, d);
+    hm[j * W + i] = lerp(hm[j * W + i], h0, w);
+  }
+}
+
+function carveLake(hm, lk) {
+  const { x: cx, z: cz, R, L } = lk;
+  const depth = 5.5;
+  const i0 = Math.max(0, Math.floor((cx - R * 2.1 + HALF) / CELL)), i1 = Math.min(W - 1, Math.ceil((cx + R * 2.1 + HALF) / CELL));
+  const j0 = Math.max(0, Math.floor((cz - R * 2.1 + HALF) / CELL)), j1 = Math.min(W - 1, Math.ceil((cz + R * 2.1 + HALF) / CELL));
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+    const x = i * CELL - HALF, z = j * CELL - HALF;
+    const d = Math.hypot(x - cx, z - cz);
+    const shapeN = 1 + (fbm(x * 0.012 + cx, z * 0.012 + cz, 3, 61) - 0.5) * 0.5;
+    const t = d / (R * shapeN);
+    if (t > 2.0) continue;
+    const h = hm[j * W + i];
+    const bowl = L - depth * (1 - smoothstep(0.05, 1.0, t));
+    const dam = L + 3.2 * smoothstep(1.0, 1.7, t);
+    const outer = Math.max(h, dam);
+    const hn = lerp(bowl, outer, smoothstep(0.75, 1.35, t));
+    hm[j * W + i] = lerp(h, hn, 1 - smoothstep(1.55, 2.0, t));
+  }
+}
+
+// Stratovolcano: a broad cone with an irregular rim, a steep-walled crater and a lava pool at the bottom (lavaY).
+// v: {x, z, Rb base radius, Rr rim radius, Rl lava-pool radius, rimH rim height above b0, depth crater depth, b0 ground level}
+function addVolcano(hm, v) {
+  const R = v.Rb + 8;
+  v.lavaY = v.b0 + v.rimH - v.depth;
+  v.flowAng = [0.9 + v.x * 0.0013, 3.4 + v.z * 0.0011, 5.3 - v.x * 0.001];
+  const i0 = Math.max(0, Math.floor((v.x - R + HALF) / CELL)), i1 = Math.min(W - 1, Math.ceil((v.x + R + HALF) / CELL));
+  const j0 = Math.max(0, Math.floor((v.z - R + HALF) / CELL)), j1 = Math.min(W - 1, Math.ceil((v.z + R + HALF) / CELL));
+  const angD = (a, b) => { let d = a - b; d = Math.atan2(Math.sin(d), Math.cos(d)); return Math.abs(d); };
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+    const x = i * CELL - HALF, z = j * CELL - HALF, dx = x - v.x, dz = z - v.z, d = Math.hypot(dx, dz);
+    if (d > R) continue;
+    const ang = Math.atan2(dz, dx), ca = Math.cos(ang), sa = Math.sin(ang);
+    const rimN = 1 + (fbm(ca * 1.6 + v.x * 0.01, sa * 1.6 + v.z * 0.01, 2, 201) - 0.5) * 0.36;
+    const Rr = v.Rr * rimN;
+    let notch = 0; for (const fa of v.flowAng) notch = Math.max(notch, Math.exp(-((angD(ang, fa) / 0.2) ** 2)));
+    const rimH = v.rimH - 9 * notch;
+    let hv;
+    if (d >= Rr) {
+      const t = clamp((d - Rr) / (v.Rb - Rr), 0, 1);
+      const gul = 0.5 + 0.5 * Math.sin(ang * 11 + fbm(ca * 2 + 5, sa * 2 + 9, 2, 202) * 9);
+      hv = rimH * Math.pow(1 - t, 1.55) * (1 + 0.1 * (gul - 0.5) * Math.sin(Math.PI * Math.min(1, t * 1.4)));
+    } else {
+      const s0 = smoothstep(v.Rl * 0.8, Rr, d);
+      hv = lerp(v.rimH - v.depth - 3, rimH, s0 * s0 * (3 - 2 * s0));
+    }
+    const wBase = 1 - smoothstep(v.Rb * 0.3, v.Rb, d);                    // flatten the old terrain under the cone
+    const base = lerp(hm[j * W + i], v.b0, wBase);
+    const rough = (fbm(x * 0.045, z * 0.045, 3, 203) - 0.5) * 7 * smoothstep(v.Rl, Rr * 1.3, d) * (1 - smoothstep(0.6, 1, (d - Rr) / (v.Rb - Rr)));
+    hm[j * W + i] = base + hv + rough;
+  }
+}
+
+// ------------------------------------------------------------------ sampling API
+export function sampleH(x, z) {
+  let fx = (x + HALF) / CELL, fz = (z + HALF) / CELL;
+  fx = clamp(fx, 0, W - 1.001); fz = clamp(fz, 0, W - 1.001);
+  const ix = fx | 0, iz = fz | 0, tx = fx - ix, tz = fz - iz;
+  const h = world.heights, i = iz * W + ix;
+  const a = h[i], b = h[i + 1], c = h[i + W], d = h[i + W + 1];
+  return a + (b - a) * tx + (c - a) * tz + (a - b - c + d) * tx * tz;
+}
+
+function poiFlatness(x, z) {   // 0 near plateaus (suppress micro detail), 1 elsewhere
+  let m = 1;
+  for (const c of world.clearZones) {
+    if (!c.flat) continue;
+    const d = Math.hypot(x - c.x, z - c.z);
+    m = Math.min(m, smoothstep(c.flat, c.flat + 8, d));
+  }
+  return m;
+}
+
+export function groundH(x, z) {
+  const h = sampleH(x, z);
+  const amp = smoothstep(-0.5, 2.5, h);
+  if (amp <= 0) return h;
+  const det = (vnoise(x * 0.65, z * 0.65, 71) - 0.5) * 0.2 + (vnoise(x * 0.17, z * 0.17, 72) - 0.5) * 0.55;
+  return h + det * amp * poiFlatness(x, z);
+}
+
+export function normalAt(x, z, s = 1.2, out = [0, 1, 0]) {
+  const hl = groundH(x - s, z), hr = groundH(x + s, z), hd = groundH(x, z - s), hu = groundH(x, z + s);
+  let nx = hl - hr, ny = 2 * s, nz = hd - hu;
+  const l = Math.hypot(nx, ny, nz);
+  out[0] = nx / l; out[1] = ny / l; out[2] = nz / l;
+  return out;
+}
+
+// returns water surface height at x,z or -Infinity if dry
+export function waterSurface(x, z) {
+  const g = groundH(x, z);
+  for (const lk of world.lakes) {
+    const d = Math.hypot(x - lk.x, z - lk.z);
+    if (d < lk.R * 1.7 && g < lk.L) return lk.L;
+  }
+  return g < SEA ? SEA : -Infinity;
+}
+
+// ------------------------------------------------------------------ generation
+export async function generateWorld(progress = () => { }) {
+  const hm = world.heights;
+  const rng = mulberry32(20240611);
+
+  // 1) base heights
+  for (let j = 0; j < W; j++) {
+    const z = j * CELL - HALF;
+    for (let i = 0; i < W; i++) hm[j * W + i] = baseHeight(i * CELL - HALF, z);
+    if (j % 48 === 0) { progress(0.45 * j / W, 'Shaping the land'); await yieldUI(); }
+  }
+
+  // 2) volcanoes (before the lakes so that those keep their distance)
+  const slopeAt = (x, z) => { const a = sampleH(x - 8, z), b = sampleH(x + 8, z), c = sampleH(x, z - 8), d = sampleH(x, z + 8); return Math.hypot(b - a, d - c) / 16; };
+  const MT1 = { x: MAIN.x - 260 * U, z: MAIN.z - 330 * U };
+  {
+    const vol = { Rb: 120, Rr: 30, Rl: 18, rimH: 58, depth: 34 };
+    let bestV = null;
+    for (let k = 0; k < 48; k++) {
+      const a = k / 48 * 6.283, rr = MAIN.R * (0.42 + 0.14 * ((k * 7) % 5) / 4), x = MAIN.x + Math.cos(a) * rr, z = MAIN.z + Math.sin(a) * rr;
+      let sum = 0, mx = -1e9, mn = 1e9;
+      for (let q = 0; q < 12; q++) { const aa = q / 12 * 6.283, hh = sampleH(x + Math.cos(aa) * vol.Rb * 0.8, z + Math.sin(aa) * vol.Rb * 0.8); sum += hh; mx = Math.max(mx, hh); mn = Math.min(mn, hh); }
+      const h0 = sampleH(x, z), mean = sum / 12;
+      if (h0 < 6 || mx > 120) continue;
+      const sc = -mean - Math.max(0, mx - 60) * 1.5 + Math.min(mn, 4) * 4 + Math.hypot(x - MT1.x, z - MT1.z) * 0.05;
+      if (!bestV || sc > bestV.sc) bestV = { x, z, a, sc, h0 };
+    }
+    if (!bestV) bestV = { x: MAIN.x + 150, z: MAIN.z + 230, a: 1, h0: sampleH(MAIN.x + 150, MAIN.z + 230) };
+    Object.assign(vol, { x: bestV.x, z: bestV.z, b0: Math.max(bestV.h0, 6), tag: 'main' });
+    addVolcano(hm, vol); world.volcanoes.push(vol);
+  }
+
+  // 3) the story layout. The landmarks are planned as a chain on a short loop (layout.js) before anything is carved.
+  const forestAt = (x, z) => fbm(x * 0.0034 + 5, z * 0.0034 - 8, 5, 91);
+  const areaSlope = (x, z, r) => { let m = 0; const h0 = sampleH(x, z); for (let k = 0; k < 8; k++) { const a = k / 8 * 6.283; m = Math.max(m, Math.abs(sampleH(x + Math.cos(a) * r, z + Math.sin(a) * r) - h0) / r); } return m; };
+  const inland = (x, z, r) => { for (let k = 0; k < 8; k++) { const a = k / 8 * 6.283; if (sampleH(x + Math.cos(a) * r, z + Math.sin(a) * r) < 3) return false; } return true; };
+  const rs = mulberry32(777001);
+  const LAKE_R = 44;
+  const lakeLevel = (x, z, R) => { const h = sampleH(x, z); let lo = 1e9; for (let k = 0; k < 16; k++) { const aa = k / 16 * 6.283; lo = Math.min(lo, sampleH(x + Math.cos(aa) * R, z + Math.sin(aa) * R)); } return Math.min(h, lo + 2.5) - 0.6; };
+  let plan = null, cabinPick = null;
+  {
+    const notVolc = (x, z, m = 25) => world.volcanoes.every((v) => Math.hypot(x - v.x, z - v.z) > v.Rb * 0.8 + m);
+    const C = [MAIN.x, MAIN.z, MAIN.R + 20, 12], ctx = { sampleH };
+    const fo = (x, z) => forestAt(x, z), asl = areaSlope, lowFo = (x, z, m) => Math.max(0, m - forestAt(x, z));
+    const cm = {
+      temple: bestCands(ctx, ...C, (x, z, h) => h > 14 && h < 75 && notVolc(x, z, 40) && inland(x, z, 55), (x, z, h) => asl(x, z, 26) * 3 + lowFo(x, z, 0.4) * 2 + Math.abs(h - 35) * 0.004, 150),
+      plane: bestCands(ctx, ...C, (x, z, h) => h > 8 && h < 85 && notVolc(x, z, 30) && inland(x, z, 30), (x, z) => asl(x, z, 20) * 3 + lowFo(x, z, 0.4), 200),
+      lake: bestCands(ctx, ...C, (x, z, h) => h > 9 && h < 40 && notVolc(x, z, 70) && inland(x, z, 85), (x, z) => asl(x, z, 44) * 3, 60),
+      cave: bestCands(ctx, ...C, (x, z, h) => { if (h < 30 || h > 120 || !notVolc(x, z, 40) || !inland(x, z, 30)) return false; const sl = asl(x, z, 18); return sl > 0.07 && sl < 0.3; }, (x, z) => Math.abs(asl(x, z, 18) - 0.15) * 3 + lowFo(x, z, 0.3), 160),
+      graves: bestCands(ctx, ...C, (x, z, h) => h > 8 && h < 100 && notVolc(x, z, 30) && inland(x, z, 26), (x, z) => asl(x, z, 16) * 3 + lowFo(x, z, 0.4) * 2, 160),
+      colossus: bestCands(ctx, ...C, (x, z, h) => h > 20 && h < 125 && notVolc(x, z, 30) && inland(x, z, 26), (x, z) => asl(x, z, 19) * 2, 160),
+      colonnade: bestCands(ctx, ...C, (x, z, h) => h > 12 && h < 90 && notVolc(x, z, 35) && inland(x, z, 40), (x, z) => asl(x, z, 25) * 3, 160),
+      jungle: bestCands(ctx, ...C, (x, z, h) => h > 8 && h < 85 && notVolc(x, z, 30) && inland(x, z, 30), (x, z) => (0.8 - fo(x, z)) * 2 + asl(x, z, 20) * 0.5, 200),
+      mine: bestCands(ctx, ...C, (x, z, h) => { if (h < 30 || h > 140 || !notVolc(x, z, 30) || !inland(x, z, 24)) return false; const sl = asl(x, z, 14); return sl > 0.08 && sl < 0.32; }, (x, z) => Math.abs(asl(x, z, 14) - 0.18) * 3, 160),
+      radio: bestCands(ctx, ...C, (x, z, h) => h > 30 && h < 140 && notVolc(x, z, 30) && inland(x, z, 24), (x, z, h) => asl(x, z, 11) * 3 - h * 0.004, 160),
+      coast: [],
+    };
+    for (let k = 0; k < 144; k++) {   // lighthouse spots: the first firm ground met when walking in from the sea
+      const a = k / 144 * 6.283;
+      for (let r = MAIN.R + 180; r > 120; r -= 3) {
+        const x = MAIN.x + Math.cos(a) * r, z = MAIN.z + Math.sin(a) * r;
+        if (sampleH(x, z) > 7.5) { if (slopeAt(x, z) <= 0.42 && notVolc(x, z, 40)) cm.coast.push({ x, z, h: sampleH(x, z), a }); break; }
+      }
+    }
+    const cabinRing = (placed) => {
+      const lk = placed.lake, out = [], L = lakeLevel(lk.x, lk.z, LAKE_R);
+      for (let k = 0; k < 36; k++) for (const f of [1.5, 1.62, 1.75]) {
+        const a = k / 36 * 6.283, x = lk.x + Math.cos(a) * LAKE_R * f, z = lk.z + Math.sin(a) * LAKE_R * f, h = sampleH(x, z);
+        if (h < L + 1 || h > L + 9 || !notVolc(x, z, 30) || slopeAt(x, z) > 0.12) continue;
+        out.push({ x, z, h, a });
+      }
+      return out;
+    };
+    const spec = {
+      sep: 30, cone: 24, coneLegs: ['temple>plane', 'temple>cabin', 'cabin>light'],
+      avoid: world.volcanoes.map((v) => ({ x: v.x, z: v.z, r: v.Rb * 0.85 })),
+      legs: [['jungle', 'temple'], ['radio', 'temple']],
+      sites: [
+        { id: 'lake', cls: 'lake', R: LAKE_R * 0.9, corr: LAKE_R * 0.55, noLeg: true },
+        { id: 'temple', cls: 'temple', R: 34, parent: 'lake', win: [130, 250], noLeg: true },
+        { id: 'plane', cls: 'plane', R: 34, parent: 'temple', win: [95, 150] },
+        { id: 'cabin', cls: cabinRing, R: 18, parent: 'temple', win: [80, 210], free: ['lake'] },
+        { id: 'light', cls: 'coast', R: 14, parent: 'cabin', win: [130, 300] },
+        { id: 'cave', cls: 'cave', R: 36, parent: 'light', win: [130, 300] },
+        { id: 'graves', cls: 'graves', R: 30, parent: 'cave', win: [90, 220] },
+        { id: 'colossus', cls: 'colossus', R: 34, parent: 'graves', win: [90, 200] },
+        { id: 'colonnade', cls: 'colonnade', R: 46, parent: 'colossus', win: [95, 200] },
+        { id: 'jungle', cls: 'jungle', R: 40, parent: 'colonnade', win: [90, 220], near: [['temple', [60, 250]]] },
+        { id: 'mine', cls: 'mine', R: 26, parent: 'temple', win: [110, 240] },
+        { id: 'radio', cls: 'radio', R: 20, parent: 'mine', win: [90, 200], near: [['temple', [60, 260]]] },
+      ],
+    };
+    plan = planChain(ctx, cm, spec, mulberry32(515151), 2500);
+    world.planInfo = { main: plan ? { score: Math.round(plan.score), pass: plan.pass, ...plan.stats } : null, dbg: planChain.last, counts: Object.fromEntries(Object.entries(cm).map(([k, v]) => [k, v.length])) };
+  }
+  if (!plan) throw new Error('story layout failed: ' + JSON.stringify(world.planInfo));
+  const PL = plan.placed;
+  world.plan = PL;
+  {
+    const lp = PL.lake, L = lakeLevel(lp.x, lp.z, LAKE_R);
+    world.lakes.push({ x: lp.x, z: lp.z, R: LAKE_R, L });
+    for (const lk of world.lakes) carveLake(hm, lk);
+  }
+  progress(0.5, 'Filling the lakes'); await yieldUI();
+
+  // 4) landmarks on the planned spots
+  const lk0 = world.lakes[0], P = PL;
+  const cabinH = sampleH(P.cabin.x, P.cabin.z);
+  const toLake = Math.atan2(lk0.z - P.cabin.z, lk0.x - P.cabin.x);  // direction facing lake
+  const cabin = { x: P.cabin.x, z: P.cabin.z, y: cabinH, yaw: toLake };
+  flatten(hm, cabin.x, cabin.z, cabinH, 11, 24);
+  const cf = { x: cabin.x + Math.cos(toLake) * 11.5 + Math.sin(toLake) * 3, z: cabin.z + Math.sin(toLake) * 11.5 - Math.cos(toLake) * 3 };   // campfire in front of the door
+  cf.y = cabinH;
+  flatten(hm, cf.x, cf.z, cabinH - 0.1, 5, 10);
+  // pier: starts at the lake bank, points to the centre
+  let pier = null;
+  for (const sgn of [1, -1]) {
+    const a = P.cabin.a + 0.9 * sgn;
+    for (let r = lk0.R * 1.6; r > lk0.R * 0.5; r -= 1.0) {
+      const x = lk0.x + Math.cos(a) * r, z = lk0.z + Math.sin(a) * r;
+      if (sampleH(x, z) < lk0.L + 0.55) { pier = { x, z, yaw: Math.atan2(lk0.z - z, lk0.x - x), y: lk0.L + 0.5, len: 15 }; break; }
+    }
+    if (pier) break;
+  }
+  if (!pier) pier = { x: lk0.x + lk0.R * 0.9, z: lk0.z, yaw: Math.PI, y: lk0.L + 0.5, len: 15 };
+  // lighthouse on the coast
+  const lh = { x: P.light.x, z: P.light.z, y: Math.max(sampleH(P.light.x, P.light.z), 5), yaw: P.light.a + Math.PI };
+  flatten(hm, lh.x, lh.z, lh.y, 9, 22);
+  // temple on its plateau, stairs facing the camp
+  const tp = { x: P.temple.x, z: P.temple.z, y: Math.max(sampleH(P.temple.x, P.temple.z), 4) };
+  tp.yaw = Math.atan2(cabin.z - tp.z, cabin.x - tp.x) + (rs() - 0.5) * 0.4;
+  flatten(hm, tp.x, tp.z, tp.y, 30, 46);
+  // hidden cave: entrance faces downhill, the passage runs uphill into the hill
+  const cv = { x: P.cave.x, z: P.cave.z, y: sampleH(P.cave.x, P.cave.z) };
+  {
+    const gx = sampleH(cv.x + 7, cv.z) - sampleH(cv.x - 7, cv.z), gz = sampleH(cv.x, cv.z + 7) - sampleH(cv.x, cv.z - 7);
+    cv.yaw = Math.atan2(gz, gx);                        // +u axis points uphill, into the hill
+    cv.y = sampleH(cv.x - Math.cos(cv.yaw) * 2, cv.z - Math.sin(cv.yaw) * 2) - 0.1;
+    cv.zones = [];
+    for (let u = -8; u <= CAVE_LEN + 12; u += 6) {
+      const sh = caveShape(Math.min(u, CAVE_LEN)), wo = (u > CAVE_LEN ? 6 : sh.w + 6), ca = Math.cos(cv.yaw), sa = Math.sin(cv.yaw);
+      const x = cv.x + ca * u - sa * sh.v, z = cv.z + sa * u + ca * sh.v;
+      flatten(hm, x, z, cv.y, wo + 1.5, wo + 11); cv.zones.push({ x, z, r: wo + 2 });
+    }
+    cv.mid = { x: cv.x + Math.cos(cv.yaw) * 24, z: cv.z + Math.sin(cv.yaw) * 24 };
+  }
+  world.pois = { cabin, campfire: cf, pier, lighthouse: lh, temple: tp, cave: cv, volcano: world.volcanoes[0], jungle: { x: P.jungle.x, z: P.jungle.z, r: 62 } };
+
+  // ---- the dinosaur island (reached through the temple portal)
+  {
+    const rd = mulberry32(424242), dn = world.dino;
+    const notVolcD = (x, z, m = 25) => world.volcanoes.every((v) => Math.hypot(x - v.x, z - v.z) > v.Rb * 0.8 + m);
+    // volcano on the north coast
+    {
+      const vol = { Rb: 110, Rr: 26, Rl: 15, rimH: 48, depth: 30, tag: 'dino' };
+      let bv = null;
+      for (let k = 0; k < 40; k++) {
+        const a = -Math.PI / 2 + (k / 40 - 0.5) * 2.4, rr = DINO.R * (0.72 + 0.2 * ((k * 5) % 3) / 2), x = DINO.x + Math.cos(a) * rr, z = DINO.z + Math.sin(a) * rr, h0 = sampleH(x, z);
+        if (h0 < 5) continue;
+        let mean = 0; for (let q = 0; q < 10; q++) { const aa = q / 10 * 6.283; mean += sampleH(x + Math.cos(aa) * vol.Rb * 0.8, z + Math.sin(aa) * vol.Rb * 0.8); }
+        mean /= 10; const sc = -mean + h0 * 0.2;
+        if (!bv || sc > bv.sc) bv = { x, z, h0, sc };
+      }
+      if (!bv) bv = { x: DINO.x - 30, z: DINO.z - 190, h0: Math.max(6, sampleH(DINO.x - 30, DINO.z - 190)) };
+      Object.assign(vol, { x: bv.x, z: bv.z, b0: Math.max(bv.h0, 6) });
+      addVolcano(hm, vol); world.volcanoes.push(vol); dn.volcano = vol;
+    }
+    const ctx = { sampleH }, C = [DINO.x, DINO.z, DINO.R + 15, 12], dist = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+    const asl = areaSlope, cd = {
+      portal: bestCands(ctx, ...C, (x, z, h) => h > 6 && h < 30 && x < DINO.x - 70 && Math.hypot(x - DINO.x, z - DINO.z) > 110 && notVolcD(x, z, 40) && inland(x, z, 34), (x, z) => asl(x, z, 20) * 3, 120),
+      lab: bestCands(ctx, ...C, (x, z, h) => h > 8 && h < 60 && notVolcD(x, z, 40) && inland(x, z, 36), (x, z) => asl(x, z, 22) * 3, 160),
+      pod: bestCands(ctx, ...C, (x, z, h) => h > 10 && h < 75 && notVolcD(x, z, 40) && inland(x, z, 34), (x, z) => asl(x, z, 20) * 3, 160),
+      tarpit: bestCands(ctx, ...C, (x, z, h) => h > 6 && h < 45 && notVolcD(x, z, 40) && inland(x, z, 34), (x, z) => asl(x, z, 22) * 3, 160),
+      nests: bestCands(ctx, ...C, (x, z, h) => h > 10 && h < 60 && notVolcD(x, z, 40) && inland(x, z, 40), (x, z) => asl(x, z, 24) * 3, 160),
+      bones: bestCands(ctx, ...C, (x, z, h) => h > 20 && h < 100 && notVolcD(x, z, 30) && inland(x, z, 28), (x, z, h) => Math.abs(asl(x, z, 16) - 0.1) - h * 0.003, 120),
+      lake: bestCands(ctx, ...C, (x, z, h) => h > 8 && h < 40 && notVolcD(x, z, 60) && inland(x, z, 64), (x, z) => asl(x, z, 40) * 3, 80),
+    };
+    const specD = {
+      sep: 26, cone: 20, coneLegs: ['portal>lab', 'lab>pod'],
+      avoid: [{ x: dn.volcano.x, z: dn.volcano.z, r: dn.volcano.Rb * 0.85 }],
+      legs: [['nests', 'portal']],
+      sites: [
+        { id: 'portal', cls: 'portal', R: 30 },
+        { id: 'lab', cls: 'lab', R: 40, parent: 'portal', win: [100, 170] },
+        { id: 'pod', cls: 'pod', R: 34, parent: 'lab', win: [120, 210] },
+        { id: 'tarpit', cls: 'tarpit', R: 34, parent: 'pod', win: [90, 190] },
+        { id: 'nests', cls: 'nests', R: 36, parent: 'tarpit', win: [80, 160], near: [['portal', [105, 190]]] },
+        { id: 'bones', cls: 'bones', R: 24, noLeg: true },
+        { id: 'lake', cls: 'lake', R: 48, corr: 36, noLeg: true },
+      ],
+    };
+    const pd = planChain(ctx, cd, specD, rd, 5000);
+    world.planInfo.dino = pd ? { score: Math.round(pd.score), pass: pd.pass, ...pd.stats } : null; world.planInfo.dcounts = Object.fromEntries(Object.entries(cd).map(([k, v]) => [k, v.length]));
+    if (!pd) throw new Error('dino layout failed: ' + JSON.stringify(world.planInfo));
+    const D = pd.placed; world.planD = D;
+    dn.portal = { x: D.portal.x, z: D.portal.z, y: Math.max(D.portal.h, 5) };
+    dn.portal.yaw = Math.atan2(DINO.z - dn.portal.z, DINO.x - dn.portal.x);
+    flatten(hm, dn.portal.x, dn.portal.z, dn.portal.y, 24, 42);
+    { const R = 44, L = { x: D.lake.x, z: D.lake.z, R, L: lakeLevel(D.lake.x, D.lake.z, R), dino: true }; world.lakes.push(L); carveLake(hm, L); dn.lake = L; }
+    // the research camp sits right beside the lab, off the route
+    {
+      const lb = D.lab, legs = [['portal', 'lab'], ['lab', 'pod'], ['pod', 'tarpit'], ['tarpit', 'nests'], ['nests', 'portal']];
+      let cb = null;
+      for (let k = 0; k < 36; k++) for (const rr of [58, 66, 76]) {
+        const a = k / 36 * 6.283, x = lb.x + Math.cos(a) * rr, z = lb.z + Math.sin(a) * rr, h = sampleH(x, z);
+        if (h < 8 || h > 45 || !inland(x, z, 34) || !notVolcD(x, z, 40) || dist({ x, z }, dn.lake) < dn.lake.R + 30) continue;
+        let ok = true; for (const [p, q] of legs) if (segDist({ x, z }, D[p], D[q]) < 34) ok = false;
+        for (const id in D) if (id !== 'lab' && dist({ x, z }, D[id]) < D[id].R + 24) ok = false;
+        if (!ok) continue;
+        const sc = -areaSlope(x, z, 22) * 100 - rr * 0.05; if (!cb || sc > cb.sc) cb = { x, z, y: h, sc };
+      }
+      dn.camp = cb || { x: lb.x + 62, z: lb.z, y: sampleH(lb.x + 62, lb.z) };
+      dn.camp.yaw = Math.atan2(dn.portal.z - dn.camp.z, dn.portal.x - dn.camp.x);
+      flatten(hm, dn.camp.x, dn.camp.z, dn.camp.y, 20, 36);
+    }
+    dn.nests = { x: D.nests.x, z: D.nests.z, y: D.nests.h }; flatten(hm, dn.nests.x, dn.nests.z, dn.nests.y, 26, 46);
+    dn.bones = { x: D.bones.x, z: D.bones.z, y: D.bones.h, yaw: rd() * 6.283 }; flatten(hm, dn.bones.x, dn.bones.z, dn.bones.y, 14, 28);
+    dn.spawn = { x: dn.portal.x + Math.cos(dn.portal.yaw) * 9, z: dn.portal.z + Math.sin(dn.portal.yaw) * 9, yaw: dn.portal.yaw };
+    dn.centre = { x: DINO.x, z: DINO.z };
+  }
+
+  // ---- ruins and buildings on the planned spots (modelled in ruins_main.js / ruins_dino.js). Only places the story uses.
+  world.extras = [];
+  {
+    const re = mulberry32(777001);
+    // k: kind, n: map name, R: cleared radius, flat: flattened radius
+    const MAIN_X = [
+      { k: 'plane', n: 'Crashed Cargo Plane', R: 36, flat: 22 },
+      { k: 'graves', n: 'Hollow Graveyard', R: 30, flat: 20 },
+      { k: 'colossus', n: 'Fallen Colossus', R: 34, flat: 14 },
+      { k: 'colonnade', n: 'Sunken Colonnade', R: 46, flat: 32 },
+      { k: 'radio', n: 'Ranger Station', R: 20, flat: 12 },
+      { k: 'mine', n: 'Old Mine', R: 26, flat: 8, hill: true },
+    ];
+    const DINO_X = [
+      { k: 'lab', n: 'Research Lab', R: 40, flat: 30 },
+      { k: 'pod', n: 'Crashed Helicopter', R: 34, flat: 26 },
+      { k: 'tarpit', n: 'Tar Pits', R: 34, flat: 24 },
+    ];
+    const put = (cfg, p, dim, face) => {
+      let yaw = re() * 6.283;
+      if (cfg.hill) { const gx = sampleH(p.x + 7, p.z) - sampleH(p.x - 7, p.z), gz = sampleH(p.x, p.z + 7) - sampleH(p.x, p.z - 7); yaw = Math.atan2(gz, gx); }   // +x points uphill
+      else if (face) yaw = Math.atan2(face.z - p.z, face.x - p.x) + (re() - 0.5) * 0.9;
+      if (cfg.flat) flatten(hm, p.x, p.z, sampleH(p.x, p.z), cfg.flat, cfg.flat + 14);
+      const e = { id: (dim ? 'd' : 'x') + cfg.k, kind: cfg.k, name: cfg.n, dim, x: p.x, z: p.z, y: sampleH(p.x, p.z), yaw, R: cfg.R };
+      world.extras.push(e);
+    };
+    for (const cfg of MAIN_X) put(cfg, PL[cfg.k], 0, tp);
+    for (const cfg of DINO_X) put(cfg, world.planD[cfg.k], 1, world.dino.portal);
+    world.extraZones = world.extras.map((e) => ({ x: e.x, z: e.z, r: e.R, flat: e.R * 0.7 }));
+  }
+
+  world.clearZones = world.clearZones.concat([
+    { x: cabin.x, z: cabin.z, r: 15, flat: 12 },
+    { x: cf.x, z: cf.z, r: 8, flat: 6 },
+    { x: lh.x, z: lh.z, r: 14, flat: 10 },
+    { x: tp.x, z: tp.z, r: 36, flat: 30 },
+    { x: cv.mid.x, z: cv.mid.z, r: 34, flat: 30 },
+    ...cv.zones.map((z) => ({ ...z, hard: true })),
+    ...world.volcanoes.map((v) => ({ x: v.x, z: v.z, r: v.Rb * 0.78, volc: true })),
+    { x: world.dino.portal.x, z: world.dino.portal.z, r: 34, flat: 28 },
+    { x: world.dino.camp.x, z: world.dino.camp.z, r: 30, flat: 22 },
+    { x: world.dino.nests.x, z: world.dino.nests.z, r: 30, flat: 28 },
+    { x: world.dino.bones.x, z: world.dino.bones.z, r: 22, flat: 16 },
+    ...world.extraZones,
+  ]);
+  // The last (Shadow) shard is hidden deep in the forest, not in the glade of its site: pick a flat pocket 52-96 m away from the glade and
+  // grow a thick grove of trees around it (see the forest control map below and placement.js).
+  {
+    const J = world.pois.jungle; let best = null, bs = -1e9;
+    for (let r = 52; r <= 96; r += 4) for (let k = 0; k < 36; k++) {
+      const a = (k / 36) * 6.283 + r * 0.37, x = J.x + Math.cos(a) * r, z = J.z + Math.sin(a) * r, h = sampleH(x, z);
+      if (h < 9 || h > 85 || Math.hypot(x - MAIN.x, z - MAIN.z) > MAIN.R - 50) continue;
+      if (world.clearZones.some((c) => Math.hypot(x - c.x, z - c.z) < c.r + 46)) continue;
+      if (world.lakes.some((lk) => Math.hypot(x - lk.x, z - lk.z) < lk.R * 1.9 + 30)) continue;
+      let sl = 0; for (const [dx, dz] of [[8, 0], [0, 8], [-8, 0], [0, -8], [6, 6], [-6, -6]]) sl = Math.max(sl, Math.abs(sampleH(x + dx, z + dz) - h));
+      if (sl > 2.6) continue;
+      const sc = forestAt(x, z) * 4 - sl * 0.6 - r * 0.004;
+      if (sc > bs) { bs = sc; best = { x, z }; }
+    }
+    if (!best) best = { x: J.x + 56, z: J.z, };
+    world.pois.jungleDeep = best; world.groves = [{ x: best.x, z: best.z, r: 46, hole: 2.4 }];
+  }
+  // paths (cabin door -> campfire -> pier)
+  const doorX = cabin.x + Math.cos(toLake) * 6, doorZ = cabin.z + Math.sin(toLake) * 6;
+  world.paths = [
+    [[doorX, doorZ], [cf.x, cf.z]],
+    [[cf.x, cf.z], [lerpv(cf.x, pier.x, 0.5) + 3, lerpv(cf.z, pier.z, 0.5) - 3], [pier.x - Math.cos(pier.yaw) * 1, pier.z - Math.sin(pier.yaw) * 1]],
+  ];
+  // spawn: between cabin and lake looking over the water
+  world.pois.spawn = { x: cf.x + Math.cos(toLake) * 4, z: cf.z + Math.sin(toLake) * 4, yaw: toLake };
+  progress(0.55, 'Placing landmarks'); await yieldUI();
+
+  // 4) control map
+  const ctrl = world.ctrl;
+  const lhPoi = world.clearZones;
+  for (let j = 0; j < W; j++) {
+    const z = j * CELL - HALF;
+    for (let i = 0; i < W; i++) {
+      const x = i * CELL - HALF;
+      const idx = j * W + i;
+      const h = hm[idx];
+      if (h < -3) continue;
+      const hl = hm[j * W + Math.max(i - 1, 0)], hr = hm[j * W + Math.min(i + 1, W - 1)];
+      const hd = hm[Math.max(j - 1, 0) * W + i], hu = hm[Math.min(j + 1, W - 1) * W + i];
+      const g = Math.hypot(hr - hl, hu - hd) / (2 * CELL);
+      let nearLake = 0;
+      for (const lk of world.lakes) { const d = Math.hypot(x - lk.x, z - lk.z); nearLake = Math.max(nearLake, 1 - smoothstep(lk.R * 1.0, lk.R * 1.25, d)); }
+      const treeline = 112 + (fbm(x * 0.01, z * 0.01, 3, 81) - 0.5) * 50;
+      const fn = fbm(x * 0.0034 + 5, z * 0.0034 - 8, 5, 91);
+      let F = smoothstep(0.40, 0.58, fn) * (1 - smoothstep(0.38, 0.75, g)) * smoothstep(2.2, 6, h) * (1 - smoothstep(treeline - 25, treeline, h));
+      let clear = 0, clearG = 0, hardC = 0;
+      for (const c of lhPoi) { const kk = 1 - smoothstep(c.r, c.r + 10, Math.hypot(x - c.x, z - c.z)); if (kk > clear) clear = kk; if (!c.keepGrass && kk > clearG) clearG = kk; if (c.hard && kk > hardC) hardC = kk; }
+      F *= 1 - clear;
+      F *= 1 - 0.6 * nearLake;
+      for (const gv of world.groves) { const gd = Math.hypot(x - gv.x, z - gv.z); if (gd < gv.r) F = Math.max(F, 0.97 * (1 - smoothstep(gv.r * 0.55, gv.r, gd)) * smoothstep(2.2, 6, h) * (1 - smoothstep(0.5, 0.85, g))); }
+      let G = smoothstep(0.7, 2.4, h) * (1 - smoothstep(0.5, 0.95, g)) * (1 - smoothstep(treeline - 5, treeline + 35, h));
+      G *= 1 - 0.55 * F;
+      G *= 1 - 0.9 * clearG * (clearG > 0.5 ? 1 : 0.4); G *= 1 - sm01(hardC);
+      const fl = fbm(x * 0.013 + 9, z * 0.013 + 3, 3, 95);
+      let A = smoothstep(0.55, 0.72, fl) * G * (1 - F);
+      let bed = 0;
+      for (const lk of world.lakes) if (h < lk.L + 0.35 && Math.hypot(x - lk.x, z - lk.z) < lk.R * 1.7) { F = 0; G = 0; A = 0; bed = Math.max(bed, clamp((lk.L + 0.35 - h) / 0.9, 0, 1)); }
+      ctrl[idx * 4] = F * 255; ctrl[idx * 4 + 1] = G * 255; ctrl[idx * 4 + 2] = bed * 230; ctrl[idx * 4 + 3] = A * 255;
+    }
+    if (j % 64 === 0) { progress(0.55 + 0.2 * j / W, 'Painting biomes'); await yieldUI(); }
+  }
+  // dirt paths
+  for (const poly of world.paths) {
+    for (let s = 0; s < poly.length - 1; s++) {
+      const [ax, az] = poly[s], [bx, bz] = poly[s + 1];
+      const len = Math.hypot(bx - ax, bz - az), n = Math.ceil(len / 0.8);
+      for (let k = 0; k <= n; k++) {
+        const x = lerp(ax, bx, k / n), z = lerp(az, bz, k / n);
+        for (let dj = -3; dj <= 3; dj++) for (let di = -3; di <= 3; di++) {
+          const i = Math.round((x + HALF) / CELL) + di, j = Math.round((z + HALF) / CELL) + dj;
+          if (i < 0 || j < 0 || i >= W || j >= W) continue;
+          const d = Math.hypot(i * CELL - HALF - x, j * CELL - HALF - z);
+          const v = (1 - smoothstep(1.1, 3.4, d)) * 255;
+          const id = (j * W + i) * 4;
+          if (v > ctrl[id + 2]) ctrl[id + 2] = v;
+          ctrl[id + 1] *= 1 - v / 255 * 0.9; ctrl[id + 3] *= 1 - v / 255;
+        }
+      }
+    }
+  }
+  world.dirtyCtrl = true;
+  progress(0.75, 'World ready');
+  return world;
+}
+const sm01 = (t) => clamp((t - 0.25) / 0.5, 0, 1);
+function lerpv(a, b, t) { return a + (b - a) * t; }

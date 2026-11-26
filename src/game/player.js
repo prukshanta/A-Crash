@@ -1,0 +1,321 @@
+// First-person controller: walk / sprint / crouch / jump / swim / fly, terrain + structure + tree collisions,
+// pointer-lock look with drag fallback, touch controls, head bob, flashlight.
+import * as THREE from 'three';
+import { groundH, waterSurface, world, HALF, CELL, W, MAIN } from './world.js';
+import { clamp, lerp } from './noise.js';
+
+const EYE = 1.7, EYE_CROUCH = 1.12, RADIUS = 0.36, LIMIT = 1010;
+
+export class Player {
+  constructor(o) {
+    this.camera = o.camera; this.canvas = o.canvas; this.structures = o.structures; this.scene = o.scene;
+    this.pos = o.pos.clone();                       // eye position
+    this.yaw = o.yaw || 0; this.pitch = 0;
+    this.vel = new THREE.Vector3();
+    this.limit = { x: MAIN.x, z: MAIN.z, r: MAIN.R + 70 };      // walkable disc (set per dimension)
+    this.keys = new Set();
+    this.mode = 'walk';                             // walk | swim | fly
+    this.canFly = true;                             // story mode turns flying off
+    this.zoomFov = 0; this.zoomK = 0;               // scoped weapons: target field of view (0 = none) and its blend
+    this.grounded = false; this.crouch = 0; this.eye = EYE;
+    this.sens = 1; this.baseFov = 72; this.fov = 72; this.sprintAmt = 0;
+    this.bobT = 0; this.bobAmp = 0; this.stepDist = 0; this.roll = 0;
+    this.active = false; this.locked = false; this.dragMode = false; this.noLock = false; this.dragging = false; this.ptr = { x: 0, y: 0, in: false }; this._jz = null; this._jzm = 0;
+    this.waterLevel = -Infinity; this.depth = 0; this.underwater = false; this.surface = 'grass';
+    this.speed = 0; this.onStep = () => { }; this.onLand = () => { }; this.onSplash = () => { };
+    this.touch = { mx: 0, mz: 0, jump: false, run: false };
+    this.flash = false; this.seated = null;
+    this.fallV = 0;
+    this.grid = o.grid;
+    // flashlight
+    this.spot = new THREE.SpotLight(0xfff0d0, 0, 70, 0.52, 0.65, 1.5);
+    this.spot.castShadow = false;
+    this.camera.add(this.spot); this.camera.add(this.spot.target); this.spot.target.position.set(0, 0, -10);
+    this.scene.add(this.camera);
+    this._bind();
+  }
+
+  // ------------------------------------------------------------------ input
+  _bind() {
+    const c = this.canvas;
+    addEventListener('keydown', (e) => {
+      if (!this.active) return;
+      if (e.code === 'Tab' || e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
+      if (e.repeat) return;
+      this.keys.add(e.code);
+      if (e.code === 'KeyG' && !this.seated && this.canFly) { this.setMode(this.mode === 'fly' ? 'walk' : 'fly'); }
+      if (e.code === 'KeyF' && !this.seated) { this.flash = !this.flash; this.onToast && this.onToast(this.flash ? 'Flashlight on' : 'Flashlight off'); }
+    });
+    addEventListener('keyup', (e) => this.keys.delete(e.code));
+    addEventListener('blur', () => { this.keys.clear(); this.ptr.in = false; });
+    // cursor position, for the look-by-cursor-offset used when the mouse can't be captured
+    addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse') { this.ptr.x = e.clientX; this.ptr.y = e.clientY; this.ptr.in = true; } });
+    document.documentElement.addEventListener('mouseleave', () => { this.ptr.in = false; });
+    document.addEventListener('pointerlockchange', () => {
+      this.locked = document.pointerLockElement === c; if (this.locked) { this.dragMode = false; this.noLock = false; }
+      this.onLockChange && this.onLockChange(this.locked);
+    });
+    document.addEventListener('pointerlockerror', () => { this._fail && this._fail(); });
+    addEventListener('mousemove', (e) => {
+      if (!this.active || !this.locked) return;
+      this.look(e.movementX, e.movementY);
+    });
+    // drag-look fallback (and touch look)
+    let drag = null;
+    c.addEventListener('pointerdown', (e) => {
+      if (!this.active) return;
+      if (e.pointerType === 'mouse' && this.locked) return;
+      if (e.pointerType === 'touch' && e.clientX < innerWidth * 0.35 && e.clientY > innerHeight * 0.4) return;
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), moved: 0 }; this.dragging = true; try { c.setPointerCapture(e.pointerId); } catch (_) { }
+    });
+    c.addEventListener('pointermove', (e) => {
+      if (!drag || drag.id !== e.pointerId) return;
+      const k = e.pointerType === 'touch' ? 1.5 : 1;
+      drag.moved += Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y);
+      this.look((e.clientX - drag.x) * k, (e.clientY - drag.y) * k); drag.x = e.clientX; drag.y = e.clientY;
+    });
+    const end = (e) => {
+      if (drag && drag.id === e.pointerId) {
+        // a quick tap with no drag fires a shot when mouse lock isn't available (the lock-free way to shoot)
+        if (e.type === 'pointerup' && e.pointerType === 'mouse' && e.button === 0 && !this.locked && drag.moved < 5 && performance.now() - drag.t < 280) this.onTap && this.onTap();
+        drag = null; this.dragging = false;
+      }
+    };
+    c.addEventListener('pointerup', end); c.addEventListener('pointercancel', end);
+    // touch stick
+    const stick = document.getElementById('stick');
+    if (stick) {
+      const knob = stick.firstElementChild; let sid = null;
+      const upd = (e) => {
+        const r = stick.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        let dx = (e.clientX - cx) / (r.width / 2), dy = (e.clientY - cy) / (r.height / 2); const l = Math.hypot(dx, dy); if (l > 1) { dx /= l; dy /= l; }
+        this.touch.mx = dx; this.touch.mz = dy; knob.style.transform = `translate(${dx * 38}px,${dy * 38}px)`;
+      };
+      stick.addEventListener('pointerdown', (e) => { sid = e.pointerId; stick.setPointerCapture(sid); upd(e); });
+      stick.addEventListener('pointermove', (e) => { if (e.pointerId === sid) upd(e); });
+      const rel = (e) => { if (e.pointerId === sid) { sid = null; this.touch.mx = this.touch.mz = 0; knob.style.transform = ''; } };
+      stick.addEventListener('pointerup', rel); stick.addEventListener('pointercancel', rel);
+    }
+    const tj = document.getElementById('tJump'), tr = document.getElementById('tRun');
+    if (tj) { tj.addEventListener('pointerdown', () => { this.touch.jump = true; }); tj.addEventListener('pointerup', () => { this.touch.jump = false; }); }
+    if (tr) { tr.addEventListener('pointerdown', () => { this.touch.run = !this.touch.run; tr.classList.toggle('on', this.touch.run); }); }
+  }
+  look(dx, dy) {
+    const s = 0.0022 * this.sens * (1 - 0.78 * this.zoomK);
+    this.yaw -= dx * s; this.pitch = clamp(this.pitch - dy * s, -1.52, 1.52);
+  }
+  // Browsers refuse a new lock for ~1.3 s after Esc, and embedded pages may not be allowed to lock at all:
+  // retry once after the cool-down, then settle on the drag-to-look fallback.
+  // A sandboxed preview frame (no allow-pointer-lock) rejects with SecurityError for ever: don't keep retrying, go
+  // straight to the drag / arrow-key look and tell the player once.
+  requestLock(tries = 2) {
+    if (this.blocked) { this.dragMode = true; this.noLock = true; this.onLockFail && this.onLockFail(); return; }
+    const fail = (e) => {
+      if (this.locked) return;
+      this.dragMode = true;
+      if (e && e.name === 'SecurityError') this.blocked = true;
+      if (tries > 1 && !this.blocked) { clearTimeout(this._rt); this._rt = setTimeout(() => { if (this.active && !this.locked) this.requestLock(tries - 1); }, 1350); }
+      else { this.noLock = true; this.onLockFail && this.onLockFail(); }
+    };
+    this._fail = fail;
+    try {
+      const p = this.canvas.requestPointerLock();
+      if (p && p.catch) p.catch(fail);
+    } catch (e) { fail(e); }
+  }
+  /** No mouse capture (sandboxed preview): the cursor works like a joystick. Rest it inside the ring to look straight,
+   *  move it outward to turn, further out to turn faster. Hold the button and drag for fine aiming. */
+  _ptrLook(dt) {
+    const jz = this._jz || (this._jz = document.getElementById('jz'));
+    const on = this.noLock && this.active && !this.locked && !this.seated;
+    const W = innerWidth, H = innerHeight, m = Math.min(W, H), dz = 0.1 * m;
+    if (jz) {
+      const sh = on ? 'block' : 'none'; if (jz.style.display !== sh) jz.style.display = sh;
+      if (on && this._jzm !== m) { this._jzm = m; jz.style.width = jz.style.height = dz * 2 + 'px'; jz.style.margin = -dz + 'px'; }
+    }
+    if (!on || !this.ptr.in || this.dragging || dt <= 0) return;
+    const f = (d, half) => { const a = Math.abs(d); if (a <= dz) return 0; return Math.sign(d) * Math.pow(Math.min(1, (a - dz) / (half * 0.85 - dz)), 1.5); };
+    this.yaw -= f(this.ptr.x - W / 2, W / 2) * 2.5 * dt * this.sens;
+    this.pitch = clamp(this.pitch - f(this.ptr.y - H / 2, H / 2) * 1.1 * dt * this.sens, -1.52, 1.52);
+  }
+  /** arrow keys turn the view while the mouse can't be captured */
+  _keyLook(dt) {
+    const K = this.keys, k = 1.7 * dt;
+    this.yaw += ((K.has('ArrowLeft') ? 1 : 0) - (K.has('ArrowRight') ? 1 : 0)) * k;
+    this.pitch = clamp(this.pitch + ((K.has('ArrowUp') ? 1 : 0) - (K.has('ArrowDown') ? 1 : 0)) * k * 0.7, -1.52, 1.52);
+  }
+  setMode(m) {
+    if (this.mode === m || (m === 'fly' && !this.canFly)) return;
+    this.mode = m; this.vel.set(0, 0, 0);
+    this.onToast && this.onToast(m === 'fly' ? 'Fly mode (Space up, C down, Shift fast) — G to land' : '');
+  }
+  teleport(x, z, yaw) {
+    const g = groundH(x, z);
+    const f = this.structures.floorHeight(x, z, g + 0.5);
+    this.pos.set(x, Math.max(g, f) + EYE + 0.05, z); this.vel.set(0, 0, 0); this.mode = 'walk';
+    if (yaw !== undefined) this.yaw = yaw;
+  }
+
+  // ------------------------------------------------------------------ collisions
+  _collideTrees(p, feetY) { this.grid.resolve(p, RADIUS, feetY); }
+  _surface(x, z, g, onFloor) {
+    if (this.depth > 0.12) return 'water';
+    if (onFloor) return 'wood';
+    const i = clamp(Math.round((x + HALF) / CELL), 0, W - 1), j = clamp(Math.round((z + HALF) / CELL), 0, W - 1), o = (j * W + i) * 4;
+    if (world.ctrl[o + 2] > 110) return 'dirt';
+    if (g > 118) return 'rock';
+    if (g < 2.3) return 'sand';
+    const gx = groundH(x + 1.5, z) - groundH(x - 1.5, z), gz = groundH(x, z + 1.5) - groundH(x, z - 1.5);
+    if (Math.hypot(gx, gz) / 3 > 0.7) return 'rock';
+    return 'grass';
+  }
+
+  // ------------------------------------------------------------------ simulation
+  update(dt) {
+    dt = Math.min(dt, 0.05); this.stun = Math.max(0, (this.stun || 0) - dt);
+    if (this.cine) return;          // a cinematic owns the camera
+    this._ptrLook(dt);
+    if (this.seated) { this.grounded = false; return; }   // a vehicle drives the camera and the position
+    const K = this.keys, T = this.touch;
+    const al = this.dragMode && !this.locked;   // no mouse capture: the arrow keys look instead of walking
+    if (al) this._keyLook(dt);
+    let fw = (K.has('KeyW') || (!al && K.has('ArrowUp')) ? 1 : 0) - (K.has('KeyS') || (!al && K.has('ArrowDown')) ? 1 : 0) - T.mz;
+    let st = (K.has('KeyD') || (!al && K.has('ArrowRight')) ? 1 : 0) - (K.has('KeyA') || (!al && K.has('ArrowLeft')) ? 1 : 0) + T.mx;
+    const len = Math.hypot(fw, st); if (len > 1) { fw /= len; st /= len; }
+    const wantRun = (K.has('ShiftLeft') || K.has('ShiftRight') || T.run) && fw > 0.1;
+    const wantJump = K.has('Space') || T.jump, wantDown = K.has('KeyC') || K.has('ControlLeft');
+    const sy = Math.sin(this.yaw), cy = Math.cos(this.yaw);
+    // forward vector (yaw 0 looks toward -Z)
+    const fx = -sy, fz = -cy, rx = cy, rz = -sy;
+    const pos = this.pos;
+    let hSpeed = 0;
+
+    if (this.mode === 'fly') {
+      const sp = (wantRun ? 70 : 20) * (K.has('AltLeft') ? 0.25 : 1);
+      const c = Math.cos(this.pitch), s = Math.sin(this.pitch);
+      const tx = (fx * c * fw + rx * st) * sp, tz = (fz * c * fw + rz * st) * sp, ty = (s * fw + (wantJump ? 1 : 0) - (wantDown ? 1 : 0)) * sp;
+      const a = 1 - Math.exp(-dt * 6);
+      this.vel.x += (tx - this.vel.x) * a; this.vel.y += (ty - this.vel.y) * a; this.vel.z += (tz - this.vel.z) * a;
+      pos.addScaledVector(this.vel, dt);
+      pos.y = Math.max(pos.y, groundH(pos.x, pos.z) + 0.6);
+      hSpeed = Math.hypot(this.vel.x, this.vel.z); this.grounded = false;
+    } else {
+      // ---- environment
+      const g0 = groundH(pos.x, pos.z);
+      const wl = waterSurface(pos.x, pos.z);
+      this.waterLevel = wl; this.depth = wl > -1e8 ? Math.max(0, wl - g0) : 0;
+      const feetY = pos.y - this.eye;
+      const fl = this.structures.floorHeight(pos.x, pos.z, feetY);
+      const onFloorAvail = fl > g0 - 0.05;
+      const ground = Math.max(g0, fl);
+
+      // swim state
+      const deep = this.depth > 1.35;
+      if (this.mode === 'walk' && deep && feetY < wl - 0.55 && fl < wl - 0.2) { this.mode = 'swim'; this.onSplash(Math.abs(this.vel.y)); }
+      else if (this.mode === 'swim' && (this.depth < 1.05 || fl > wl - 0.3)) { this.mode = 'walk'; }
+
+      if (this.mode === 'swim') {
+        const sp = wantRun ? 4.2 : 2.5;
+        const tx = (fx * fw + rx * st) * sp, tz = (fz * fw + rz * st) * sp;
+        const a = 1 - Math.exp(-dt * 3);
+        this.vel.x += (tx - this.vel.x) * a; this.vel.z += (tz - this.vel.z) * a;
+        const bob = Math.sin(U_TIME() * 1.6) * 0.04;
+        let ty = ((wantJump ? 1 : 0) - (wantDown ? 1 : 0)) * 1.8;
+        // gentle pitch-driven diving when moving forward
+        if (fw > 0.2 && this.pitch < -0.45) ty -= 1.2 * Math.abs(this.pitch);
+        else if (fw > 0.2 && this.pitch > 0.55) ty += 1.0;
+        const top = wl + 0.18 + bob, floorY = g0 + 0.45;
+        if (ty === 0) ty = (top - pos.y) * 2.0;     // float to the surface
+        this.vel.y += (ty - this.vel.y) * (1 - Math.exp(-dt * 4));
+        const p = { x: pos.x + this.vel.x * dt, z: pos.z + this.vel.z * dt };
+        this._collideTrees(p, -1e9); this.structures.collide(p, RADIUS, pos.y - this.eye);
+        pos.x = p.x; pos.z = p.z;
+        pos.y = clamp(pos.y + this.vel.y * dt, groundH(pos.x, pos.z) + 0.45, top);
+        hSpeed = Math.hypot(this.vel.x, this.vel.z); this.grounded = false; this.eye = EYE;
+      } else {
+        // ---- walking
+        const wade = this.depth > 0.25 ? clamp(1 - (this.depth - 0.25) * 0.42, 0.45, 1) : 1;
+        const crouching = wantDown && this.grounded;
+        const target = crouching ? 1 : 0;
+        this.crouch += (target - this.crouch) * (1 - Math.exp(-dt * 10));
+        this.eye = lerp(EYE, EYE_CROUCH, this.crouch);
+        const sp = (crouching ? 1.9 : wantRun ? 6.6 : 3.7) * wade;
+        const tx = (fx * fw + rx * st) * sp, tz = (fz * fw + rz * st) * sp;
+        const a = (1 - Math.exp(-dt * (this.grounded ? 11 : 1.6))) * (this.stun > 0 ? 0.18 : 1);
+        this.vel.x += (tx - this.vel.x) * a; this.vel.z += (tz - this.vel.z) * a;
+        if (this.grounded && (wantJump) && !crouching) { this.vel.y = 5.4 * (this.depth > 0.4 ? 0.8 : 1); this.grounded = false; }
+        this.vel.y -= 17 * dt;
+        // horizontal move in sub-steps
+        const dist = Math.hypot(this.vel.x, this.vel.z) * dt, n = Math.max(1, Math.ceil(dist / 0.22));
+        for (let s = 0; s < n; s++) {
+          const mx = this.vel.x * dt / n, mz = this.vel.z * dt / n;
+          let nx = pos.x + mx, nz = pos.z + mz;
+          const fy = pos.y - this.eye;
+          // slope limiting (only on the ground)
+          if (this.grounded) {
+            const gOld = Math.max(groundH(pos.x, pos.z), this.structures.floorHeight(pos.x, pos.z, fy));
+            const gNew = Math.max(groundH(nx, nz), this.structures.floorHeight(nx, nz, fy));
+            const run = Math.hypot(mx, mz) || 1e-6;
+            if ((gNew - gOld) / run > 1.15 && gNew - gOld > 0.35) {
+              // try sliding along either axis
+              const gx = Math.max(groundH(pos.x + mx, pos.z), this.structures.floorHeight(pos.x + mx, pos.z, fy));
+              const gz = Math.max(groundH(pos.x, pos.z + mz), this.structures.floorHeight(pos.x, pos.z + mz, fy));
+              const okx = Math.abs(mx) > 1e-7 && (gx - gOld) / Math.abs(mx) < 1.15, okz = Math.abs(mz) > 1e-7 && (gz - gOld) / Math.abs(mz) < 1.15;
+              nx = okx ? pos.x + mx : pos.x; nz = okz ? pos.z + mz : pos.z;
+              if (!okx) this.vel.x *= 0.5; if (!okz) this.vel.z *= 0.5;
+            }
+          }
+          const p = { x: nx, z: nz };
+          this._collideTrees(p, fy); this.structures.collide(p, RADIUS, fy);
+          pos.x = p.x; pos.z = p.z;
+        }
+        // vertical
+        const g1 = groundH(pos.x, pos.z);
+        const fl1 = this.structures.floorHeight(pos.x, pos.z, pos.y - this.eye);
+        const ground1 = Math.max(g1, fl1);
+        let feet = pos.y - this.eye + this.vel.y * dt;
+        if (this.grounded && this.vel.y <= 0 && feet - ground1 < 0.55 && feet > ground1 - 0.9) feet = ground1;   // stick to slopes / stairs
+        if (feet <= ground1) {
+          if (!this.grounded && this.vel.y < -4.5) this.onLand(-this.vel.y, this._surface(pos.x, pos.z, g1, fl1 > g1));
+          if (!this.grounded && this.depth > 0.3 && this.vel.y < -2) this.onSplash(-this.vel.y);
+          feet = ground1; this.vel.y = 0; this.grounded = true;
+        } else this.grounded = false;
+        pos.y = feet + this.eye;
+        hSpeed = Math.hypot(this.vel.x, this.vel.z);
+        this.surface = this._surface(pos.x, pos.z, g1, fl1 > g1 + 0.02);
+        // footsteps
+        if (this.grounded && hSpeed > 0.8) {
+          this.stepDist += hSpeed * dt;
+          const stride = crouching ? 1.4 : wantRun ? 2.3 : 1.75;
+          if (this.stepDist > stride) { this.stepDist = 0; this.onStep(this.surface, clamp(hSpeed / 6.6, 0.3, 1.2), crouching); }
+        }
+      }
+    }
+    this.speed = hSpeed;
+    // world limit
+    { const L = this.limit, dx = pos.x - L.x, dz = pos.z - L.z, r = Math.hypot(dx, dz); if (r > L.r) { pos.x = L.x + dx * L.r / r; pos.z = L.z + dz * L.r / r; } }
+
+    // water / camera state
+    if (this.mode !== 'fly') {
+      const wl = waterSurface(pos.x, pos.z); this.waterLevel = wl;
+      this.underwater = wl > -1e8 && pos.y < wl - 0.02;
+    } else { const wl = waterSurface(pos.x, pos.z); this.underwater = wl > -1e8 && pos.y < wl; }
+
+    // ---- camera feel
+    const moving = this.grounded && hSpeed > 0.6;
+    this.bobAmp += ((moving ? clamp(hSpeed / 6.6, 0.25, 1) : 0) - this.bobAmp) * (1 - Math.exp(-dt * 8));
+    this.bobT += dt * (6 + hSpeed * 0.9);
+    const bobY = Math.sin(this.bobT * 2) * 0.032 * this.bobAmp, bobX = Math.cos(this.bobT) * 0.022 * this.bobAmp;
+    this.sprintAmt += ((wantRun && hSpeed > 4.5 ? 1 : 0) - this.sprintAmt) * (1 - Math.exp(-dt * 5));
+    this.fov = this.baseFov + 7 * this.sprintAmt + (this.mode === 'fly' ? 3 * Math.min(1, hSpeed / 40) : 0);
+    { const zt = this.zoomFov > 0 ? 1 : 0; this.zoomK += (zt - this.zoomK) * (1 - Math.exp(-dt * 14)); if (this.zoomK > 0.002) this.fov = this.fov + (this.zoomFov - this.fov) * this.zoomK; }
+    this.roll += (-st * 0.012 - this.roll) * (1 - Math.exp(-dt * 6));
+    const cam = this.camera;
+    cam.position.set(pos.x + rx * bobX, pos.y + bobY, pos.z + rz * bobX);
+    cam.rotation.set(this.pitch, this.yaw, this.roll, 'YXZ');
+    if (Math.abs(cam.fov - this.fov) > 0.01) { cam.fov = this.fov; cam.updateProjectionMatrix(); }
+    const tgt = this.flash ? 38 : 0; this.spot.intensity += (tgt - this.spot.intensity) * (1 - Math.exp(-dt * 20));
+    cam.updateMatrixWorld();
+  }
+}
+let _t = 0; export const setPlayerTime = (t) => { _t = t; }; const U_TIME = () => _t;

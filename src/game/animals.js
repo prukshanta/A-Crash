@@ -1,0 +1,276 @@
+// Procedural animals: cows and horses around the camp; tigers, bears and elephants in the jungle (they defend their territory).
+// Every animal is ONE draw call: legs / head / trunk / tail / ears are animated in the vertex shader from a per-vertex rig attribute.
+import * as THREE from 'three';
+import { SPECIES } from './animal_geo.js';
+import { makeMaterial } from './animal_mat.js';
+import { ANIMALS, CREATURES, lookOf } from './creatures/index.js';
+import { bind as bindModel, beginFrame as modelFrame } from './creatures/model_runtime.js';
+import { world, groundH, waterSurface, HALF, CELL, W, MAIN } from './world.js';
+import { mulberry32, vnoise, clamp, smoothstep } from './noise.js';
+
+const V3 = THREE.Vector3, TAU = Math.PI * 2;
+const rnd = mulberry32(4242);
+
+// geometry (animal_geo.js: lofted anatomical meshes) and the procedural fur / skin material (animal_mat.js)
+export { ellipsoid, limb } from './animal_geo.js';
+
+// ---------------------------------------------------------------- the herd manager
+export function makeAnimals(scene, ctx) {
+  const { grid, structures, audio, camera } = ctx;
+  const cabin = world.pois.cabin, camp = world.pois.campfire;
+  const rs = mulberry32(90210);
+  const species = {}; const get = (k, v = 0) => { const key = k + v; return species[key] || (species[key] = SPECIES[k](v)); };
+  const list = [], circles = [];
+  const ctrlAt = (x, z, ch) => { const i = clamp(Math.round((x + HALF) / CELL), 0, W - 1), j = clamp(Math.round((z + HALF) / CELL), 0, W - 1); return world.ctrl[(j * W + i) * 4 + ch] / 255; };
+  const slopeAt = (x, z) => Math.hypot(groundH(x + 3, z) - groundH(x - 3, z), groundH(x, z + 3) - groundH(x, z - 3)) / 6;
+  const wetAt = (x, z) => { const w = waterSurface(x, z); return w > -1e8 ? w - groundH(x, z) : 0; };
+  const free = (x, z, r) => { const p = { x, z }; const g = grid.resolve(p, r); structures.collide(p, r, groundH(x, z)); return g < 0.05 && Math.hypot(p.x - x, p.z - z) < 0.05; };
+  const nearVolc = (x, z) => world.volcanoes.some((v) => v.x < 0 && Math.hypot(x - v.x, z - v.z) < v.Rb + 12);
+  const okLand = (x, z, r = 1.2) => groundH(x, z) > 2.2 && !nearVolc(x, z) && wetAt(x, z) < 0.2 && slopeAt(x, z) < 0.42 && free(x, z, r) && Math.hypot(x - cabin.x, z - cabin.z) > 16;
+  const farFromSites = (x, z, d) => ['temple', 'cave', 'lighthouse'].every((k) => !world.pois[k] || Math.hypot(world.pois[k].x - x, world.pois[k].z - z) > d);
+
+  // every creature's stats / hit volumes / spawn rules live in its own file (creatures/<id>.js)
+  const CFG = {}, MASS = {}, HP = {}, HIT = {}, HEIGHT = {};
+  for (const d of ANIMALS) { CFG[d.id] = d.stats; MASS[d.id] = d.mass; HP[d.id] = d.hp; HIT[d.id] = d.hit; HEIGHT[d.id] = d.height; }
+  function spawn(kind, x, z, variant = 0, home = null) {
+    const look = lookOf(kind), sp = get(look, variant), cfg = CFG[kind], mat = makeMaterial(look, variant, rs()), mesh = new THREE.Mesh(sp.geo, mat);
+    mesh.rotation.order = 'YZX'; mesh.frustumCulled = true; mesh.castShadow = false; mesh.receiveShadow = true; scene.add(mesh);
+    const a = {
+      kind, cfg, sp, mesh, mat, u: mat.userData.u, x, z, y: groundH(x, z), h: rs() * TAU, speed: 0, want: 0, state: 'idle', st: rs() * 3, ph: rs(), amp: 0, pitch: 0, roll: 0,
+      home: home || { x, z, r: cfg.homeR || 90 }, tx: x, tz: z, cd: 0, stam: cfg.stamina || 0, stuck: 0, headP: 0, headY: 0, rear: 0, windup: 0, nextCall: 6 + rs() * 25, alertT: 0, dormant: false, circ: { x, z, r: cfg.r }, hitDone: false, trunk: 0, ear: 0, graze: 0,
+      hpT: 0, hyT: 0, leader: null, scale: CREATURES[kind].scale ? CREATURES[kind].scale(rs) : 1,
+    };
+    mesh.scale.setScalar(a.scale);
+    a.hp = a.max = HP[kind]; a.dead = false; a.deadT = 0; a.fall = 0; a.hurtT = 0; a.height = HEIGHT[kind];
+    a.hitSpheres = (o) => {
+      const c = Math.cos(a.h), s = Math.sin(a.h), k = a.scale, fl = a.fall;
+      for (const [lx, ly, r, head] of HIT[kind]) {
+        if (fl > 0.4) o.push([a.x + c * lx * k * (1 - fl) - s * ly * k * fl * 0.5, a.y + ly * k * (1 - fl) + r * k * 0.7, a.z + s * lx * k * (1 - fl) + c * ly * k * fl * 0.5, r * k, 0]);
+        else o.push([a.x + c * lx * k, a.y + ly * k, a.z + s * lx * k, r * k, head ? 1 : 0]);
+      }
+    };
+    a.kx = 0; a.kz = 0; a.mass = MASS[kind] || 1;
+    a.push = (vx, vz) => { const k = 1 / a.mass; a.kx += vx * k; a.kz += vz * k; const sp = Math.hypot(a.kx, a.kz); if (sp > 26) { a.kx *= 26 / sp; a.kz *= 26 / sp; } a.speed *= 0.55; };
+    a.damage = (dmg, fx, fz, head) => {
+      if (a.dead) return; a.hp -= dmg; a.hurtT = 1;
+      const d = Math.hypot(a.x - fx, a.z - fz) || 1;
+      if (a.hp <= 0) { a.dead = true; a.deadT = 0; a.state = 'dead'; audio.call(kind === 'cow' ? 'moo2' : kind === 'horse' ? 'snort' : kind === 'elephant' ? 'trumpet' : 'growl', d, 0); if (out.onKilled) out.onKilled(a); return; }
+      if (cfg.kind === 'tame') { a.state = 'flee'; a.st = 7; a.tx = a.x + (a.x - fx) / d * 60; a.tz = a.z + (a.z - fz) / d * 60; if (rs() < 0.6) audio.call(kind === 'cow' ? 'moo' : 'whinny', d, 0); }
+      else if (a.state !== 'chase' && a.state !== 'charge' && a.state !== 'attack') { a.state = kind === 'elephant' ? 'charge' : 'chase'; a.stam = cfg.stamina + 4; a.warned = false; audio.call(cfg.snd, d, 0); if (a.pack) for (const o of a.pack) if (o !== a && !o.dead && o.state !== 'attack') { o.state = 'chase'; o.stam = o.cfg.stamina; o.warned = false; } }
+    };
+    a.dist = 0; list.push(a); circles.push(a.circ); place(a, 0);
+    bindModel(a, CREATURES[kind], variant);       // optional imported 3D model (creatures/<id>.js -> model); the built-in body stays if it cannot be used
+    return a;
+  }
+  function place(a, dt) {
+    const c = Math.cos(a.h), s = Math.sin(a.h), L = a.sp.len * 0.32 * a.scale, Wd = a.sp.wid * 0.5 * a.scale;
+    const hF = groundH(a.x + c * L, a.z + s * L), hB = groundH(a.x - c * L, a.z - s * L), hL = groundH(a.x - s * Wd, a.z + c * Wd), hR = groundH(a.x + s * Wd, a.z - c * Wd);
+    const k = dt > 0 ? Math.min(1, dt * 8) : 1;
+    a.pitch += (Math.atan2(hF - hB, L * 2) - a.pitch) * k; a.roll += (-Math.atan2(hL - hR, Wd * 2) - a.roll) * k;
+    a.y += ((hF + hB + hL + hR) / 4 - a.y) * k;
+    const animatedModel = a.model && a.model.animated;     // an imported model with its own animation clips: no procedural bounce
+    const m = a.mesh; m.position.set(a.x, a.y - 0.02 + (animatedModel ? 0 : Math.sin(a.ph * TAU * 2) * 0.012 * a.amp), a.z);
+    const rp = a.kind === 'bear' ? 0.75 : a.kind === 'tiger' || a.kind === 'wolf' ? 0.25 : 0.15; m.position.y += (a.kind === 'bear' ? 0.55 : 0.2) * a.rear;
+    if (a.fall > 0) m.position.y += a.height * 0.28 * a.fall;
+    m.rotation.set(a.roll + a.fall * 1.5, -a.h, a.pitch + (a.rear || 0) * rp, 'YZX');
+  }
+  // random walkable target around the home point
+  function pickTarget(a, maxR) {
+    if (a.guard) { for (let k = 0; k < 10; k++) { const ang = rs() * TAU, r = 2 + rs() * a.guard.r, x = a.guard.x + Math.cos(ang) * r, z = a.guard.z + Math.sin(ang) * r; if (wetAt(x, z) < 0.3 && free(x, z, a.cfg.r)) { a.tx = x; a.tz = z; return true; } } a.tx = a.guard.x; a.tz = a.guard.z; return false; }
+    for (let k = 0; k < 8; k++) {
+      const ang = rs() * TAU, r = 6 + rs() * (maxR || a.home.r), x = a.home.x + Math.cos(ang) * r, z = a.home.z + Math.sin(ang) * r;
+      if (okLand(x, z, a.cfg.r) && (a.cfg.kind === 'tame' || ctrlAt(x, z, 0) > 0.25)) { a.tx = x; a.tz = z; return true; }
+    }
+    a.tx = a.home.x; a.tz = a.home.z; return false;
+  }
+  function steer(a, dt, desiredH, speed, turnMul = 1) {
+    let dh = desiredH - a.h; dh = Math.atan2(Math.sin(dh), Math.cos(dh));
+    const mt = a.cfg.turn * turnMul * dt; a.h += clamp(dh, -mt, mt);
+    // slow down when facing away from the target
+    const face = Math.max(0.15, Math.cos(clamp(dh, -1.4, 1.4)));
+    a.speed += (speed * face - a.speed) * Math.min(1, dt * 3.5);
+    const nx = a.x + Math.cos(a.h) * a.speed * dt, nz = a.z + Math.sin(a.h) * a.speed * dt, p = { x: nx, z: nz };
+    const wet = wetAt(nx, nz);
+    if (wet > 0.55 || groundH(nx, nz) < 0.7) { a.speed *= 0.3; a.stuck += dt * 2; a.h += (rs() < 0.5 ? 1 : -1) * 1.2 * dt * 3; return; }
+    grid.resolve(p, a.cfg.r, a.y); structures.collide(p, a.cfg.r, a.y);
+    const moved = Math.hypot(p.x - a.x, p.z - a.z), want = a.speed * dt;
+    if (want > 0.002 && moved < want * 0.45) a.stuck += dt; else a.stuck = Math.max(0, a.stuck - dt);
+    a.x = p.x; a.z = p.z; a.circ.x = a.x; a.circ.z = a.z;
+  }
+  function knock(a, dt) {     // shoved by a bullet / blast / hit: decaying slide that still respects water and solid things
+    const sp = Math.hypot(a.kx, a.kz); if (sp < 0.25) { a.kx = a.kz = 0; return; }
+    const p = { x: a.x + a.kx * dt, z: a.z + a.kz * dt };
+    if (wetAt(p.x, p.z) > 0.8 || groundH(p.x, p.z) < 0.5) { a.kx = a.kz = 0; return; }
+    grid.resolve(p, a.cfg.r, a.y); structures.collide(p, a.cfg.r, a.y);
+    a.x = p.x; a.z = p.z; a.circ.x = a.x; a.circ.z = a.z;
+    const f = Math.pow(0.04, dt); a.kx *= f; a.kz *= f;
+  }
+  function gait(a, dt) {
+    const stride = a.kind === 'elephant' ? 3.4 : a.kind === 'cow' ? 1.9 : 2.2;
+    a.ph = (a.ph + a.speed / stride * dt * 0.5) % 1; a.amp += (clamp(a.speed / 3.2, 0, 1) * (a.speed > 4.5 ? 1.15 : 1) - a.amp) * Math.min(1, dt * 8);
+  }
+  function applyUniforms(a, t, dt) {
+    const u = a.u; u.uPh.value = a.ph; u.uAmp.value = a.amp; u.uTimeA.value = t + a.ph * 0;
+    a.headP += (a.hpT - a.headP) * Math.min(1, dt * 5); a.headY += (a.hyT - a.headY) * Math.min(1, dt * 5);
+    u.uHeadP.value = a.headP; u.uHeadY.value = a.headY; u.uRear.value = a.rear; u.uTrunk.value = a.trunk; u.uEar.value = a.ear; u.uTail.value = a.kind === 'cow' ? 0.5 : a.kind === 'horse' ? 0.35 : 0.25 + (a.state === 'charge' ? 0.3 : 0);
+    if (a.model) a.model.update(a, dt);
+  }
+
+  // ---------------------------------------------------------------- placement
+  const add = (kind, n, centre, rMin, rMax, variantFn, homeR) => {
+    let placed = 0;
+    for (let t = 0; t < 400 && placed < n; t++) {
+      const ang = rs() * TAU, r = rMin + rs() * (rMax - rMin), x = centre.x + Math.cos(ang) * r, z = centre.z + Math.sin(ang) * r;
+      if (!okLand(x, z, 1.6) || ctrlAt(x, z, 0) > 0.3) continue;
+      if (list.some((o) => Math.hypot(o.x - x, o.z - z) < 5)) continue;
+      spawn(kind, x, z, variantFn ? variantFn(placed) : 0, { x: centre.x, z: centre.z, r: homeR }); placed++;
+    }
+  };
+  // wild animals: jungle (dense forest) far from the camp
+  const wildSpot = (cx, cz, rMin, rMax, tries = 600) => {
+    for (let k = 0; k < tries; k++) {
+      const ang = rs() * TAU, r = rMin + rs() * (rMax - rMin), x = cx + Math.cos(ang) * r, z = cz + Math.sin(ang) * r;
+      if (Math.hypot(x - cabin.x, z - cabin.z) < 260 || ctrlAt(x, z, 0) < 0.6 || !okLand(x, z, 2.2) || !farFromSites(x, z, 45)) continue;
+      if (list.some((o) => o.cfg.kind === 'wild' && Math.hypot(o.x - x, o.z - z) < 70)) continue;
+      return [x, z];
+    }
+    return null;
+  };
+  const P = world.pois, anywhere = [MAIN.x, MAIN.z];
+  const wild = (kind, n, cx, cz, rMin, rMax, herd) => {
+    let leader = null;
+    for (let i = 0; i < n; i++) {
+      const sp = herd && leader ? [leader.x + (rs() - 0.5) * 18, leader.z + (rs() - 0.5) * 18] : wildSpot(cx, cz, rMin, rMax);
+      if (!sp || (herd && leader && !okLand(sp[0], sp[1], 2.4))) continue;
+      const a = spawn(kind, sp[0], sp[1], 0, { x: sp[0], z: sp[1], r: CFG[kind].homeR || 70 }); if (herd) { if (!leader) leader = a; else a.leader = leader; }
+    }
+  };
+  // each creature file decides where it lives (cow.js, horse.js, tiger.js ...): called in registry order
+  const SPAWN = { add, wild, camp, poi: P, anywhere };
+  for (const d of ANIMALS) if (d.spawn) d.spawn(SPAWN);
+  for (const a of list) { a.hpT = 0; a.hyT = 0; }
+
+  // ---------------------------------------------------------------- per-frame behaviour
+  const out = { list, circles, hurt: null, onAlert: null, onKilled: null, nearest: 1e9, aggressive: 0, visible: true };
+  const tmpP = { x: 0, z: 0 };
+  out.update = (t, dt, tgt, flags = {}) => {
+    // tgt: {x, z, y, speed, crouch, inVehicle, vx, vz}
+    let nearest = 1e9, hunters = 0;
+    const camR = camera ? new V3(Math.cos(camera.rotation.y), 0, -Math.sin(camera.rotation.y)) : new V3(1, 0, 0);
+    modelFrame(camera);
+    for (const a of list) {
+      const dx = tgt.x - a.x, dz = tgt.z - a.z, d = Math.hypot(dx, dz); a.dist = d;
+      if (a.dead) {
+        a.deadT += dt; a.fall = Math.min(1, a.fall + dt * 1.1); a.speed = 0; a.amp *= 0.9; a.hpT = -0.3; a.mesh.castShadow = false;
+        if (a.deadT > 80 && d > 120 && a.mesh.visible) a.mesh.visible = false;
+        if (a.deadT > 240 && d > 160 && !a.guard) { a.dead = false; a.hp = a.max; a.fall = 0; a.state = 'idle'; a.x = a.home.x; a.z = a.home.z; a.mesh.visible = out.visible; a.deadT = 0; a.dormant = false; }
+        knock(a, dt); place(a, dt); applyUniforms(a, t, dt); continue;
+      }
+      // dormant far away
+      const far = d > 230 && a.state !== 'chase' && a.state !== 'charge';
+      if (far !== a.dormant) { a.dormant = far; a.mesh.visible = !far; }
+      if (far) continue;
+      a.mesh.castShadow = d < 70;
+      const cfg = a.cfg; a.cd -= dt; a.st -= dt; a.hpT = 0; a.hyT = 0; a.rear += (0 - a.rear) * Math.min(1, dt * 4); a.ear += (0.25 * Math.sin(t * 1.7 + a.ph * 9) - a.ear) * Math.min(1, dt * 3); a.trunk += (Math.sin(t * 0.9 + a.ph * 7) * 0.1 - a.trunk) * Math.min(1, dt * 3);
+      const toward = Math.atan2(dz, dx);
+      if (cfg.kind === 'tame') {
+        // cows and horses: graze, wander, glance at the player, drift away when someone charges at them
+        const scare = d < 7 && tgt.speed > 5.5;
+        if (scare && a.state !== 'flee') { a.state = 'flee'; a.st = 2.5; a.tx = a.x - dx / d * 25; a.tz = a.z - dz / d * 25; if (a.kind === 'horse' && d < 14) audio.call('whinny', d, camR.x * dx / d + camR.z * dz / d); }
+        if (a.state === 'idle' || a.state === 'graze') {
+          a.speed *= Math.pow(0.02, dt); a.graze += ((a.state === 'graze' ? 1 : 0) - a.graze) * Math.min(1, dt * 3);
+          a.hpT = a.state === 'graze' ? (cfg.grazeP ?? -1.0) : 0;
+          if (d < 9) { a.hyT = clamp(Math.atan2(Math.sin(toward - a.h), Math.cos(toward - a.h)), -0.7, 0.7); a.hpT = 0.05; }
+          if (a.st <= 0) { if (rs() < 0.55) { a.state = 'wander'; pickTarget(a); a.st = 8 + rs() * 12; } else { a.state = rs() < 0.65 ? 'graze' : 'idle'; a.st = 5 + rs() * 12; } }
+        } else if (a.state === 'wander' || a.state === 'flee') {
+          const fl = a.state === 'flee', ex = a.tx - a.x, ez = a.tz - a.z, dd = Math.hypot(ex, ez);
+          steer(a, dt, Math.atan2(ez, ex), fl ? cfg.run : cfg.walk * (a.kind === 'horse' && rs() < 0.0008 ? 2.2 : 1));
+          if (dd < 2.5 || a.st <= 0 || a.stuck > 1.2) { a.state = 'graze'; a.st = 4 + rs() * 8; a.stuck = 0; }
+        }
+        a.nextCall -= dt;
+        if (a.nextCall <= 0 && d < 120) { audio.call(cfg.snd === 'moo' ? (rs() < 0.8 ? 'moo' : 'moo2') : (rs() < 0.5 ? 'whinny' : 'snort'), d, (camR.x * dx + camR.z * dz) / Math.max(1, d)); a.nextCall = 14 + rs() * 30; } else if (a.nextCall <= 0) a.nextCall = 6 + rs() * 8;
+      } else {
+        // wild animals
+        const detect = cfg.detect * (tgt.crouch > 0.5 ? 0.55 : 1) * (tgt.speed > 5.5 ? 1.25 : 1) * (tgt.inVehicle ? 1.35 : 1), aggro = cfg.aggro * (tgt.crouch > 0.5 ? 0.7 : 1) * (tgt.inVehicle ? 1.25 : 1);
+        hunters += a.state === 'chase' || a.state === 'charge' || a.state === 'attack' ? 1 : 0;
+        const alive = !flags.dead;
+        switch (a.state) {
+          case 'idle': case 'rest':
+            a.speed *= Math.pow(0.02, dt); a.hpT = a.kind === 'elephant' ? 0.0 : -0.3; if (a.kind === 'bear') a.hpT = -0.6;
+            if (a.st <= 0) { a.state = 'roam'; pickTarget(a); a.st = 9 + rs() * 14; }
+            if (alive && d < detect * 0.8 && a.cd <= 0) { a.state = 'alert'; a.alertT = 0; a.st = 99; }
+            break;
+          case 'roam': {
+            const ex = a.tx - a.x, ez = a.tz - a.z, dd = Math.hypot(ex, ez);
+            if (a.leader && Math.hypot(a.leader.x - a.x, a.leader.z - a.z) > 14) { a.tx = a.leader.x + (rs() - 0.5) * 8; a.tz = a.leader.z + (rs() - 0.5) * 8; }
+            steer(a, dt, Math.atan2(ez, ex), cfg.walk * (a.leader && Math.hypot(a.leader.x - a.x, a.leader.z - a.z) > 18 ? 1.8 : 1));
+            if (dd < 3 || a.st <= 0 || a.stuck > 1.2) { a.state = 'idle'; a.st = 3 + rs() * 8; a.stuck = 0; }
+            if (alive && d < detect * 0.8 && a.cd <= 0) { a.state = 'alert'; a.alertT = 0; }
+            break;
+          }
+          case 'alert': { // freeze, face the intruder, warn
+            a.speed *= Math.pow(0.01, dt); a.alertT += dt;
+            let dh = toward - a.h; dh = Math.atan2(Math.sin(dh), Math.cos(dh)); a.h += clamp(dh, -cfg.turn * dt, cfg.turn * dt);
+            a.hpT = a.kind === 'elephant' ? 0.1 : -0.2; a.ear += (a.kind === 'elephant' ? 0.9 - a.ear : 0) * Math.min(1, dt * 6);
+            if (a.alertT > 0.05 && !a.warned) { a.warned = true; audio.call(cfg.warn, d, (camR.x * dx + camR.z * dz) / Math.max(1, d)); if (out.onAlert) out.onAlert(a); if (a.kind === 'elephant') a.trunkUp = 1.2; }
+            if (a.kind === 'elephant') a.trunk += ((a.trunkUp > 0 ? 1.0 : 0.0) - a.trunk) * Math.min(1, dt * 6); a.trunkUp = Math.max(0, (a.trunkUp || 0) - dt);
+            if (!alive || d > detect * 1.25) { a.state = 'idle'; a.st = 5; a.warned = false; a.cd = 6; }
+            else if (d < aggro && a.alertT > (a.kind === 'elephant' ? 1.1 : 0.45)) { a.state = a.kind === 'elephant' ? 'charge' : 'chase'; a.stam = cfg.stamina; a.st = 0; a.warned = false; audio.call(cfg.snd, d, (camR.x * dx + camR.z * dz) / Math.max(1, d)); if (a.pack) for (const o of a.pack) if (o !== a && !o.dead && (o.state === 'idle' || o.state === 'roam' || o.state === 'alert' || o.state === 'return')) { o.state = 'chase'; o.stam = o.cfg.stamina; o.warned = false; } }
+            break;
+          }
+          case 'chase': case 'charge': {
+            if (!alive) { a.state = 'idle'; a.st = 6; a.cd = 8; break; }
+            a.stam -= dt;
+            const aim = Math.atan2(dz + (tgt.vz || 0) * 0.25, dx + (tgt.vx || 0) * 0.25), sp = cfg.run * (a.stam < 1.5 ? 0.55 : 1);
+            steer(a, dt, aim, sp, 1.0);
+            a.hpT = a.kind === 'elephant' ? -0.15 : 0.12; if (a.kind === 'elephant') { a.ear += (0.8 - a.ear) * Math.min(1, dt * 6); a.trunk += (0.7 - a.trunk) * Math.min(1, dt * 4); }
+            if (d < cfg.reach && a.cd <= 0) { a.state = 'attack'; a.windup = 0; a.hitDone = false; }
+            if (a.guard && Math.hypot(a.x - a.guard.x, a.z - a.guard.z) > a.guard.leash) { a.state = 'return'; a.stuck = 0; break; }
+            if (d > cfg.lose || a.stam < -5 || a.stuck > 2.5) { a.state = a.guard ? 'return' : 'idle'; a.st = 8; a.cd = 10; a.warned = false; a.stuck = 0; }
+            a.nextCall -= dt; if (a.nextCall <= 0) { audio.call(cfg.snd, d, (camR.x * dx + camR.z * dz) / Math.max(1, d)); a.nextCall = 4 + rs() * 3; }
+            break;
+          }
+          case 'return': {
+            const ex = a.guard.x - a.x, ez = a.guard.z - a.z, dd = Math.hypot(ex, ez);
+            steer(a, dt, Math.atan2(ez, ex), cfg.run * 0.75); a.hpT = 0.05;
+            if (dd < 5 || a.stuck > 2) { a.state = 'idle'; a.st = 4; a.cd = 4; a.stuck = 0; a.warned = false; }
+            if (alive && d < aggro * 0.7 && a.cd <= 0) { a.state = 'chase'; a.stam = cfg.stamina; }
+            break;
+          }
+          case 'attack': {
+            a.speed *= Math.pow(0.001, dt); a.windup += dt;
+            let dh = toward - a.h; dh = Math.atan2(Math.sin(dh), Math.cos(dh)); a.h += clamp(dh, -cfg.turn * 1.5 * dt, cfg.turn * 1.5 * dt);
+            const w = a.windup / (a.kind === 'elephant' ? 0.7 : 0.4);
+            if (a.kind === 'bear') a.rear += (1.0 * Math.min(1, w) - a.rear) * Math.min(1, dt * 12);
+            else if (a.kind === 'tiger' || a.kind === 'wolf') { a.hpT = 0.0; a.rear += (0.7 * Math.min(1, w) - a.rear) * Math.min(1, dt * 12); }
+            else { a.rear += (0.6 * Math.min(1, w) - a.rear) * Math.min(1, dt * 10); a.trunk += (1.0 - a.trunk) * Math.min(1, dt * 8); }
+            if (w >= 1 && !a.hitDone) {
+              a.hitDone = true;
+              if (d < cfg.reach + 1.1 && out.hurt) { out.hurt(cfg.dmg, a.x, a.z, a.kind); }
+              if (a.kind === 'tiger' || a.kind === 'bear' || a.kind === 'wolf') audio.call('growl', d, 0);
+            }
+            if (w >= 1.5) { a.state = 'chase'; a.cd = cfg.cd; }
+            break;
+          }
+        }
+        nearest = Math.min(nearest, d);
+      }
+      // reset the call timer for wild animals that are idle (rare distant calls)
+      if (cfg.kind === 'wild' && (a.state === 'idle' || a.state === 'roam')) { a.nextCall -= dt; if (a.nextCall <= 0) { if (d < 150) audio.call(a.kind === 'tiger' ? 'growl' : cfg.snd, d + 20, (camR.x * dx + camR.z * dz) / Math.max(1, d)); a.nextCall = 35 + rs() * 50; } }
+      knock(a, dt); gait(a, dt); place(a, dt); applyUniforms(a, t, dt);
+    }
+    out.nearest = nearest; out.aggressive = hunters;
+  };
+  // story guards: fixed posts (a pack of wolves, tigers at the cave) that chase intruders but give up and return to their post
+  out.spawnGuard = (kind, x, z, o = {}) => {
+    const a = spawn(kind, x, z, 0, { x, z, r: o.r || 8 }); a.guard = { x, z, r: o.r || 8, leash: o.leash || 60 }; a.cfg = { ...a.cfg, ...(o.cfg || {}) };
+    if (o.hp) a.hp = a.max = o.hp; if (o.scale) { a.scale = o.scale; a.mesh.scale.setScalar(a.scale); }
+    { const q = { x: a.x, z: a.z }; if (grid.resolve(q, a.cfg.r + 0.4) > 0) { a.x = q.x; a.z = q.z; a.circ.x = q.x; a.circ.z = q.z; a.guard.x = q.x; a.guard.z = q.z; } }
+    a.h = o.yaw != null ? o.yaw : a.h; a.state = 'idle'; a.st = rs() * 3; a.y = o.y != null ? o.y : a.y; place(a, 0); return a;
+  };
+  out.remove = (a) => { a.dead = true; a.deadT = 9999; a.mesh.visible = false; a.hp = 0; a.guard = a.guard || {}; };
+  // after the player dies or respawns calm everyone down
+  out.setVisible = (v) => { out.visible = v; for (const a of list) a.mesh.visible = v && !a.dormant && !(a.dead && a.deadT > 80); };
+  out.calm = () => { for (const a of list) if (a.cfg.kind === 'wild') { a.state = 'idle'; a.st = 6; a.cd = 12; a.warned = false; a.rear = 0; } };
+  return out;
+}

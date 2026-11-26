@@ -1,0 +1,499 @@
+import * as THREE from 'three';
+import { installFog, U } from './shaderlib.js';
+import { generateWorld, world, groundH, HALF, CELL, W, MAIN } from './world.js';
+import { makeTerrainArrays, makeMacroTexture, makeWaterNormals, makeBarks, makeFoliage, makeBuildingTex, TEX } from './textures.js';
+import { makeWorldTextures, makeTerrainMaterial, Terrain } from './terrain.js';
+import { Sky } from './sky.js';
+import { makeWater } from './water.js';
+import { LODField } from './lodfield.js';
+import { makeTreeMaterials, buildTreeVariants } from './trees.js';
+import { makeRockMaterial, buildRockVariants, buildBushVariants, buildFernVariants, buildLogVariants } from './props.js';
+import { placeAll } from './placement.js';
+import { makeGrass } from './grass.js';
+import { buildStructures } from './structures.js';
+import { buildSites } from './sites.js';
+import { makeKit } from './kit.js';
+import { buildMainRuins } from './ruins_main.js';
+import { buildDinoRuins } from './ruins_dino.js';
+import { FX } from './fx.js';
+import { Player, setPlayerTime } from './player.js';
+import { Audio } from './audio.js';
+import { makeFauna } from './fauna.js';
+import { makeAnimals } from './animals.js';
+import { makeDinos } from './dinos.js';
+import { buildDinoWorld } from './dino_world.js';
+import { makeDimension } from './dimension.js';
+import { makeWeapons } from './weapons.js';
+import { makePickups } from './pickups.js';
+import { makeInventory } from './inventory.js';
+import { makeVolcanoes } from './volcano.js';
+import { makeVehicles } from './vehicles.js';
+import { UI } from './ui.js';
+import { makeStory } from './story.js';
+import { makeWaypoint } from './waypoint.js';
+import { makeWraiths } from './wraith.js';
+import { makeHeli } from './heli.js';
+import { makeDarkFX } from './darkfx.js';
+import { makeHaunt } from './haunt.js';
+import { ColliderGrid } from './colliders.js';
+import { LightPool } from './lights.js';
+import { smoothstep, clamp } from './noise.js';
+import { makeCrash } from './crash.js';
+
+const params = new URLSearchParams(location.search);
+const DBG = new Set((params.get('dbg') || '').split(','));
+const $ = (id) => document.getElementById(id);
+const isTouch = matchMedia('(pointer:coarse)').matches && 'ontouchstart' in window;
+const yieldUI = () => new Promise((r) => setTimeout(r, 0));
+const setProgress = (f, t) => { $('bar').style.width = (clamp(f, 0, 1) * 100).toFixed(0) + '%'; if (t) $('status').textContent = t; };
+
+// The game ships on a single Low preset (smooth on integrated graphics, phones and tablets).
+const Q = { pr: 1, shadow: 1024, range: 45, vegDensity: 0.6, grassNear: 52000, grassMid: 0, flowers: 4500, treeDist: [30, 90, 520], terrainDist: 0.7 };
+
+// ------------------------------------------------------------------ intro screen
+if (isTouch) $('keysPC').classList.add('hidden');
+let phase = 'idle', enterGame = null, selMode = 'story';
+try { const m = params.get('mode') || localStorage.getItem('verdant.mode'); if (m === 'open' || m === 'story') selMode = m; } catch (e) { /* ignore */ }
+const goLabel = () => (selMode === 'open' ? 'Explore the open world' : 'Begin the story');
+function pickMode(m) { selMode = m; document.body.dataset.mode = m; document.querySelectorAll('#modes .mode').forEach((b) => b.classList.toggle('on', b.dataset.mode === m)); if (phase === 'idle') $('go').textContent = goLabel(); else if (phase === 'ready') $('go').textContent = m === 'open' ? 'Enter the open world' : 'Enter the story'; }
+document.querySelectorAll('#modes .mode').forEach((b) => b.addEventListener('click', () => { if (phase === 'entered') return; pickMode(b.dataset.mode); }));
+pickMode(selMode);
+$('go').addEventListener('click', () => {
+  if (phase === 'idle') {
+    phase = 'loading'; $('go').disabled = true; $('go').textContent = 'Loading…';
+    document.querySelector('#intro .bar').style.opacity = 1;
+    boot().then(() => { phase = 'ready'; $('go').disabled = false; pickMode(selMode); $('status').textContent = 'Ready'; document.querySelector('#intro .bar').style.opacity = 0; if (params.has('auto')) enterGame(); })
+      .catch((e) => { console.error(e); $('status').textContent = 'Error: ' + e.message; window.__error = e.message + '\n' + (e.stack || ''); });
+  } else if (phase === 'ready') enterGame();
+});
+if (params.has('auto')) setTimeout(() => $('go').click(), 50);
+
+// ------------------------------------------------------------------ boot
+async function boot() {
+  installFog();
+  const canvas = $('view');
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+  let userPR = Math.min(window.devicePixelRatio || 1, parseFloat(params.get('pr') || Q.pr)), autoScale = 1;
+  const applyPR = () => { renderer.setPixelRatio(Math.max(0.4, userPR * autoScale)); renderer.setSize(innerWidth, innerHeight, false); };
+  applyPR();
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap; renderer.shadowMap.autoUpdate = false;   // the shadow map is refreshed by the frame loop (every other frame at walking speed)
+  TEX.aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.12, 7000);
+
+  await generateWorld((f, t) => setProgress(f * 0.3, t));
+  makeWorldTextures();
+  const arrays = await makeTerrainArrays((f, t) => setProgress(0.3 + f * 0.12, t));
+  const macro = makeMacroTexture(); const waterN = makeWaterNormals();
+  const terrainMat = makeTerrainMaterial({ albedo: arrays.albedo, normal: arrays.normal, macro });
+  const sky = new Sky(scene, renderer); sky.setShadowRange(Q.range, Q.shadow);
+  const terrain = new Terrain(scene, terrainMat, Q);
+  const water = makeWater(scene, waterN);
+
+  setProgress(0.45, 'Growing trees'); await yieldUI();
+  const barks = makeBarks(), foliage = makeFoliage();
+  const treeMats = makeTreeMaterials(barks, foliage);
+  const { defs: treeDefs, meta: treeMeta } = buildTreeVariants(renderer, barks, foliage, treeMats, Q.treeDist);
+  const rockMat = makeRockMaterial(arrays, macro);
+  const place = await placeAll(treeMeta, Q, (f, t) => setProgress(0.5 + f * 0.25, t));
+  setProgress(0.78, 'Placing vegetation'); await yieldUI();
+  const fields = [];
+  const mkField = (name, defs, data) => { const f = new LODField(scene, defs, name); f.setInstances(data); fields.push(f); return f; };
+  mkField('trees', treeDefs, place.trees);
+  mkField('rocks', buildRockVariants(rockMat), place.rocks);
+  mkField('bushes', buildBushVariants(foliage), place.bushes);
+  mkField('ferns', buildFernVariants(foliage), place.ferns);
+  mkField('logs', buildLogVariants(treeMats.wood.spruce), place.logs);
+  const grass = makeGrass(scene, macro, Q);
+  setProgress(0.86, 'Building the cabin'); await yieldUI();
+  const pool = new LightPool(scene, 4);
+  const grid = new ColliderGrid(place.colliders);
+  const bt = makeBuildingTex();
+  const structures = buildStructures(scene, { bt, barks, rockMat, pool });
+  const sites = buildSites(scene, { bt, pool, S: structures });
+  const volcano = makeVolcanoes(scene, { pool });
+  const dinoWorld = buildDinoWorld(scene, { pool, S: structures, sites });
+  const kit = makeKit(scene, { pool, S: structures, sites });
+  const rA = buildMainRuins(kit, world.extras.filter((e) => e.dim === 0)), rB = buildDinoRuins(kit, world.extras.filter((e) => e.dim === 1));
+  const ruins = { items: rA.items.concat(rB.items), loot: rA.loot.concat(rB.loot), slots: { ...rA.slots, ...rB.slots }, shrineArena: rB.shrineArena, heliSite: rB.heliSite, update(t, st) { rA.update(t, st); rB.update(t, st); } };
+  const fauna = makeFauna(scene);
+  setProgress(0.92, 'Drawing the map'); await yieldUI();
+
+  const sp = world.pois.spawn, cab = world.pois.cabin;
+  const player = new Player({ camera, canvas, scene, structures, grid, pos: new THREE.Vector3(sp.x, groundH(sp.x, sp.z) + 1.7, sp.z), yaw: -sp.yaw - Math.PI / 2 });
+  const audio = new Audio();
+  const animals = makeAnimals(scene, { grid, structures, audio, camera });
+  const dinos = makeDinos(scene, { grid, structures, audio, camera, volcano });
+  const creatures = { circles: animals.circles.concat(dinos.circles), list: animals.list.concat(dinos.list) };
+  const game = { pool, grid, groundH, structures, sites, renderer, scene, camera, sky, terrain, water, world, fields, grass, place, fauna, player, audio, animals, dinos, volcano, dinoWorld, ruins, pos: player.pos, dead: false, dimension: 0, mode: selMode };
+  window.__game = game;
+  const vehicles = makeVehicles(scene, { pool, structures, grid, audio, camera, player, animals: creatures, game }); game.vehicles = vehicles;
+  const ui = new UI(game); game.ui = ui;
+  player.onToast = (m) => ui.toast(m);
+  const weapons = makeWeapons(scene, camera, { audio, pool, player, toast: (m) => ui.toast(m), $ }); game.weapons = weapons;
+  const wraiths = makeWraiths(game); game.wraiths = wraiths;
+  const tgtCache = [];
+  weapons.targets = () => { if (dimension.dim) return dinos.list; tgtCache.length = 0; for (const a of animals.list) tgtCache.push(a); for (const w of wraiths.list) tgtCache.push(w); return tgtCache; };
+  weapons.onKill = (e) => { const nm = e.cfg && e.cfg.name ? e.cfg.name : e.kind[0].toUpperCase() + e.kind.slice(1); ui.toast(nm + ' down', 1600); story.onKill(e); };
+  weapons.onShot = () => { if (dimension.dim) dinos.gunshot(player.pos.x, player.pos.z); };
+  const pickups = makePickups(scene, { weapons, audio, toast: (m, ms) => ui.toast(m, ms), structures, sites, ruins }); game.pickups = pickups;
+  const bag = makeInventory(game, { weapons, pickups, ui, audio, $ }); game.bag = bag;
+  const dimension = makeDimension(game); game.dim = dimension;
+  const hauntZones = world.extras.filter((e) => e.kind === 'graves' || e.kind === 'hamlet' || e.kind === 'well').map((e) => ({ x: e.x, z: e.z, r: e.kind === 'graves' ? 44 : 34, w: e.kind === 'graves' ? 0.6 : 0.2, night: 1 })); game.hauntZones = hauntZones;
+  const heli = makeHeli(game); game.heli = heli; game.dinoPortal = dinoWorld.portal ? dinoWorld.portal.fx : null;
+  // moving between places (and worlds) in one call: used by the story and the respawn
+  const fadeFx = $('fade');
+  game.setWorld = (dim, x, z) => { if (dimension.dim !== dim) dimension.setDim(dim, true); game.forceTerrain = 1; for (const f of fields) f.update(x, z, true); };
+  game.tele = (x, z, dim, yaw) => { vehicles.exit(true); heli.exit(true); game.setWorld(dim || 0, x, z); player.teleport(x, z, yaw || 0); player.pitch = 0; player.vel.set(0, 0, 0); };
+  const waypoint = makeWaypoint(game); game.waypoint = waypoint;
+  game.crash = makeCrash(game); if (DBG.has('nocine')) game.noCine = true;
+  const story = makeStory(game, { scene, pool, audio, structures, sites, ruins, volcano, toast: (m, ms) => ui.toast(m, ms) });
+  const haunt = makeHaunt(game); game.haunt = haunt;
+  dinos.onKilled = (a) => story.onBossKill(a);
+  wraiths.onKill = (w) => story.onWraithKill(w);
+  const darkfx = makeDarkFX(scene);
+  sky.onLightning = (k) => { audio.thunder && audio.thunder(k); };
+  dimension.onSwitch = () => { game.forceTerrain = 1; for (const f of fields) f.update(player.pos.x, player.pos.z, true); weapons.touch(); };
+  game.heal = (n) => { health.hp = Math.min(health.max, health.hp + n); health.since = 0; };
+  // ---- health: wild animals hurt, health regenerates, falling asleep at the cabin after a mauling
+  const health = { hp: 100, max: 100, since: 99, inv: 0, deadT: 0, flash: 0 };
+  game.health = health;
+  const DEATH = { tiger: 'Mauled by a tiger', bear: 'Mauled by a bear', elephant: 'Trampled by an elephant', lava: 'You fell into the volcano', trex: 'Eaten by a Tyrannosaurus', raptor: 'Torn apart by raptors', trike: 'Gored by a Triceratops', steg: 'Struck by a Stegosaurus', wolf: 'Torn apart by wolves', wraith: 'The dark took you', blast: 'Blown up by a grenade' };
+  // how hard each creature throws the player when it connects (m/s)
+  const KB = { wolf: 9, tiger: 18, bear: 24, elephant: 24, trex: 32, raptor: 13, trike: 22, steg: 19, wraith: 3, blast: 16 };
+  function hurtPlayer(dmg, ax, az, kind) {
+    if (game.dead || game.cine || health.inv > 0 || state !== 'playing') return;
+    if (heli.seated && heli.alt > 4) return;               // nothing on the ground can reach a helicopter in the air
+    const inVeh = !!player.seated, god = game.mode === 'open', kb = KB[kind] || 11;
+    weapons.cancelUse();
+    const dx = player.pos.x - ax, dz = player.pos.z - az, d = Math.hypot(dx, dz) || 1;
+    if (god) { health.inv = 0.6; health.flash = Math.max(health.flash, 0.25); audio.thud(0.7); }
+    else {
+      if (inVeh) dmg *= 0.55;
+      dmg = weapons.absorb(dmg);
+      health.hp = Math.max(0, health.hp - dmg); health.since = 0; health.inv = 0.9; health.flash = 1;
+      audio.hurt(clamp(dmg / 30, 0.35, 1.2));
+    }
+    if (inVeh) vehicles.knock(ax, az, kb * 0.65);
+    else {
+      const k = kind === 'blast' ? 1 : 1.0; player.vel.x += dx / d * kb * k; player.vel.z += dz / d * kb * k; player.vel.y = Math.max(player.vel.y, 4.2 + kb * 0.14); player.grounded = false; player.stun = 0.4 + kb * 0.012;
+      player.pitch = clamp(player.pitch + 0.05 + kb * 0.004, -1.5, 1.5); game.shakeT = Math.max(game.shakeT || 0, 0.35 + kb * 0.01);
+    }
+    if (!god && health.hp <= 0) die(kind);
+  }
+  function die(kind) {
+    story.onDeath(); haunt.hide();
+    game.dead = true; health.deadT = 0; $('deadT').textContent = DEATH[kind] || 'You were hurt too badly';
+    $('dead').classList.add('show'); player.keys.clear(); vehicles.exit(true); heli.exit(true); audio.hurt(1.5); weapons.setTrigger(false);
+  }
+  function respawn() {
+    game.dead = false; health.hp = health.max; health.inv = 2; $('dead').classList.remove('show');
+    const rs = story.respawnSpot();
+    if (rs) { game.tele(rs.x, rs.z, rs.dim, 0); wraiths.reset(); animals.calm(); ui.say('You come to, a little way from where you fell.', 3200); weapons.onDeath(); return; }
+    if (dimension.dim) { dimension.setDim(0, true); game.forceTerrain = 1; for (const f of fields) f.update(cab.x, cab.z, true); }
+    const x = cab.x + Math.cos(cab.yaw) * 9, z = cab.z + Math.sin(cab.yaw) * 9;
+    player.teleport(x, z, Math.atan2(-(cab.x - x), -(cab.z - z))); player.pitch = 0; player.vel.set(0, 0, 0); animals.calm(); wraiths.reset();
+    ui.say('You wake up beside the old cabin. Keep your distance from the wild animals.', 3600); weapons.onDeath();
+  }
+  animals.hurt = hurtPlayer; dinos.hurt = hurtPlayer; game.hurt = hurtPlayer;
+  dinos.onAlert = (a) => { if (alertCool > 0) return; const m = a.kind === 'trex' ? 'A Tyrannosaurus has spotted you. RUN!' : a.kind === 'raptor' ? 'Raptors! They hunt in packs. Keep moving!' : ''; if (m) { alertCool = 7; ui.toast(m, 3600); } };
+  let alertCool = 0;
+  const ALERT = { tiger: 'A tiger has spotted you. Back away or run!', bear: 'A bear rears up. Do not go any closer!', elephant: 'An elephant trumpets a warning. Keep your distance!' };
+  animals.onAlert = (a) => { if (alertCool > 0 || !ALERT[a.kind]) return; alertCool = 7; ui.toast(ALERT[a.kind], 3600); };
+  player.onStep = (s, k, c) => audio.step(s, k, c);
+  player.onLand = (v, s) => audio.land(v, s);
+  player.onSplash = (v) => audio.splash(v);
+  player.onLockChange = (locked) => { if (!locked && state === 'playing') pause(); else if (locked && state === 'playing') document.documentElement.style.cursor = 'none'; };
+  let lockWarned = false;
+  const framed = (() => { try { return window.self !== window.top; } catch (_) { return true; } })();
+  const lockMsg = framed
+    ? 'Mouse capture is blocked in this preview. Move the cursor out of the centre ring to turn, or open the game file in Chrome for full mouse look.'
+    : 'Your browser did not allow mouse capture. Click the game to retry, or move the cursor out of the centre ring to turn.';
+  player.onLockFail = () => {
+    if (state === 'playing') document.documentElement.style.cursor = 'crosshair';
+    if (lockWarned) return; lockWarned = true;
+    ui.sayNow(lockMsg, 9000);
+  };
+  player.onTap = () => { if (state !== 'playing') return; weapons.setTrigger(true); setTimeout(() => weapons.setTrigger(false), 95); };
+
+  // ------------------------------------------------------------------ state machine
+  let state = 'ready';
+  const hideHUD = () => $('hud').classList.toggle('off');
+  // Story: mortal, no flying, a fixed clock, supplies are used by hand from the bag, and the quest drives everything.
+  // Open World: immortal, fly + time + weather + teleport, a full loadout, no objectives.
+  function applyMode(m) {
+    const open = m === 'open'; game.mode = m; document.body.dataset.mode = m;
+    player.canFly = open; if (!open && player.mode === 'fly') player.setMode('walk');
+    weapons.autoEquip = open; weapons.god = open;
+    story.setEnabled(!open); $('mSub').textContent = open ? 'Open World · immortal, free to roam' : 'Story Mode · Escape from Verdant Isle';
+    if (open) { health.hp = health.max; ui.setObjective(''); }
+  }
+  game.applyMode = applyMode;
+  function enter() {
+    phase = 'entered'; try { localStorage.setItem('verdant.mode', selMode); } catch (e) { /* ignore */ }
+    $('intro').style.display = 'none'; $('hud').classList.remove('off'); $('touch').classList.toggle('hidden', !isTouch);
+    applyMode(selMode);
+    audio.start(); state = 'playing'; player.active = true; if (!isTouch) player.requestLock();
+    if (selMode === 'story') story.begin();
+    else {
+      sky.setHours(10); sky.setWeather(0); weapons.giveAll(); if (heli.repair) heli.repair();
+      ui.toast('Open World: you cannot die. G fly · Tab bag · M map · T / [ ] time · R rain', 6000);
+    }
+    document.documentElement.style.cursor = 'none'; ui.tipsT = 0;
+  }
+  enterGame = enter;
+  function syncMenu() {
+    { const n = $('lockNote'); const on = !isTouch && player.dragMode && !player.locked; n.style.display = on ? 'block' : 'none'; if (on) n.textContent = lockMsg + ' Arrow keys, or holding the button and dragging, also turn.'; }
+    $('sTime').value = sky.hours; $('vTime').textContent = fmtH(sky.hours);
+    $('sSens').value = player.sens; $('vSens').textContent = player.sens.toFixed(2);
+    $('sFov').value = player.baseFov; $('vFov').textContent = Math.round(player.baseFov) + '°';
+    $('sVol').value = audio.vol; $('vVol').textContent = Math.round(audio.vol * 100) + '%';
+    $('sDist').value = renderDist; $('vDist').textContent = renderDist >= 1800 ? 'Max' : renderDist + ' m';
+    $('sScale').value = userPR; $('vScale').textContent = userPR.toFixed(2) + '×';
+    $('sGrass').value = grass.shared.uDensity.value; $('vGrass').textContent = Math.round(grass.shared.uDensity.value * 100) + '%';
+    seg('segSpeed', sky.paused ? 0 : Math.round(sky.speed * 60)); seg('segWeather', sky.weatherTarget < 0.3 ? 0 : sky.weatherTarget < 0.8 ? 0.55 : 1); seg('segShadow', sky.shadows === false ? 0 : 1); seg('segHud', ui.full ? 1 : 0); seg('segHorror', haunt.level);
+  }
+  // render distance: far terrain chunks and vegetation are dropped and the fog thickens to hide the edge
+  let renderDist = 1800;
+  try { const d = parseFloat(localStorage.getItem('verdant.dist')); if (d >= 350 && d <= 1800) renderDist = d; } catch (e) { /* ignore */ }
+  function setDist(R) {
+    renderDist = R; terrain.setFar(R); for (const f of fields) f.setMaxDist(R); sky.rdFog = R >= 1800 ? 1 : Math.pow(1800 / R, 1.5); game.forceTerrain = 1;
+    try { localStorage.setItem('verdant.dist', String(R)); } catch (e) { /* ignore */ }
+  }
+  game.setDist = setDist; if (renderDist < 1800) setDist(renderDist);
+  function seg(id, v) { document.querySelectorAll('#' + id + ' button').forEach((b) => b.classList.toggle('on', Math.abs(parseFloat(b.dataset.v) - v) < 0.01)); }
+  const fmtH = (h) => String(Math.floor(h)).padStart(2, '0') + ':' + String(Math.floor((h % 1) * 60)).padStart(2, '0');
+  function pause() {
+    if (state !== 'playing') return;
+    state = 'paused'; player.active = false; player.keys.clear(); document.documentElement.style.cursor = '';
+    if (document.pointerLockElement) document.exitPointerLock();
+    syncMenu(); $('menu').classList.remove('hidden'); audio.suspend(true);
+  }
+  function resume() {
+    if (state === 'playing') return;
+    if (state === 'map') { ui.toggleMap(false); $('journal').classList.add('hidden'); story.hideEnding(); bag.hide(); }
+    state = 'playing'; player.active = true; $('menu').classList.add('hidden'); audio.suspend(false); document.documentElement.style.cursor = 'none';
+    if (!isTouch) player.requestLock();
+  }
+  game.resume = resume; game.enter = enter; game.pause = pause;
+  function openMap() { if (state !== 'playing') return; state = 'map'; player.active = false; player.keys.clear(); if (document.pointerLockElement) document.exitPointerLock(); document.documentElement.style.cursor = ''; ui.toggleMap(true); }
+  function openJournal() { if (state !== 'playing') return; state = 'map'; player.active = false; player.keys.clear(); if (document.pointerLockElement) document.exitPointerLock(); document.documentElement.style.cursor = ''; story.renderJournal(); $('journal').classList.remove('hidden'); }
+  function openBag() { if (state !== 'playing' || game.dead) return; state = 'map'; player.active = false; player.keys.clear(); weapons.setTrigger(false); weapons.setAim(false); if (document.pointerLockElement) document.exitPointerLock(); document.documentElement.style.cursor = ''; bag.open(); }
+  bag.onClose(() => { if (state === 'map') resume(); });
+  game.closeOverlay = resume; game.openBag = openBag;
+  let endingPending = false;
+  game.openEnding = () => { endingPending = true; };
+  let shotUrl = null;
+  function showShot() {
+    renderer.render(scene, camera);
+    canvas.toBlob((b) => { if (!b) return; if (shotUrl) URL.revokeObjectURL(shotUrl); shotUrl = URL.createObjectURL(b); $('shotImg').src = shotUrl; $('shot').classList.remove('hidden'); }, 'image/png');
+  }
+  function closeShot() {
+    $('shot').classList.add('hidden'); $('shotImg').removeAttribute('src'); if (shotUrl) { URL.revokeObjectURL(shotUrl); shotUrl = null; }
+    if (state === 'map') resume();
+  }
+  function photo() { if (state === 'playing') { state = 'map'; player.active = false; player.keys.clear(); if (document.pointerLockElement) document.exitPointerLock(); document.documentElement.style.cursor = ''; } showShot(); }
+  $('shot').addEventListener('click', closeShot);
+  canvas.addEventListener('click', () => { if (state === 'playing' && !player.locked && !isTouch) player.requestLock(); });
+  addEventListener('keydown', (e) => {
+    if (e.repeat) return;
+    const k = e.code;
+    if (!$('shot').classList.contains('hidden')) { if (k === 'Escape' || k === 'KeyP') closeShot(); return; }
+    if (k === 'Escape') { if (state === 'playing') pause(); else if (state === 'paused') resume(); else if (state === 'map') resume(); return; }
+    if (k === 'Tab') { e.preventDefault(); if (state === 'playing') openBag(); else if (state === 'map' && bag.shown) resume(); return; }
+    if (state === 'map') { if (bag.shown) { if (k.startsWith('Digit')) { weapons.key(k, game); bag.render(); } return; } if (k === 'KeyM' || k === 'KeyJ') resume(); return; }
+    if (state === 'paused') return;
+    if (state !== 'playing') return;
+    if (!game.dead) weapons.key(k, game);
+    if (k === 'KeyM') openMap();
+    else if (k === 'KeyT' && game.mode === 'open') { sky.paused = !sky.paused; ui.toast(sky.paused ? 'Time frozen' : 'Time flowing'); }
+    else if (k === 'BracketLeft' && game.mode === 'open') { sky.setHours(sky.hours - 1); ui.toast('Time ' + fmtH(sky.hours)); }
+    else if (k === 'BracketRight' && game.mode === 'open') { sky.setHours(sky.hours + 1); ui.toast('Time ' + fmtH(sky.hours)); }
+    else if (k === 'KeyR' && !player.seated && game.mode === 'open') { sky.setWeather(sky.weatherTarget < 0.5 ? 1 : 0); ui.toast(sky.weatherTarget > 0.5 ? 'Rain rolling in…' : 'Skies clearing…'); }
+    else if (k === 'KeyH') hideHUD();
+    else if (k === 'KeyP') photo();
+    else if (k === 'KeyJ' && game.mode === 'story') openJournal();
+    else if (k === 'KeyY' && game.mode === 'story') story.cycle();
+  });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) pause(); });
+  // firing: left mouse (pointer locked) or the on-screen FIRE button
+  addEventListener('mousedown', (e) => {
+    if (state !== 'playing' || isTouch) return;
+    if (e.button === 0 && player.locked) weapons.setTrigger(true);
+    else if (e.button === 2 && (player.locked || e.target === canvas)) { if (player.locked) weapons.setAim(true); else weapons.setTrigger(true); }
+  });
+  addEventListener('mouseup', (e) => { if (e.button === 0) weapons.setTrigger(false); else if (e.button === 2) { weapons.setAim(false); if (!player.locked) weapons.setTrigger(false); } });
+  addEventListener('wheel', (e) => { if (state === 'playing' && player.locked && !player.seated && !game.dead && weapons.has()) weapons.cycle(e.deltaY > 0 ? 1 : -1); }, { passive: true });
+  canvas.addEventListener('contextmenu', (e) => { if (state === 'playing') e.preventDefault(); });
+  { const tf = $('tFire'); tf.addEventListener('pointerdown', (e) => { e.preventDefault(); weapons.setTrigger(true); }); for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) tf.addEventListener(ev, () => weapons.setTrigger(false)); }
+
+  // menu wiring
+  const on = (id, fn) => $(id).addEventListener('input', (e) => fn(parseFloat(e.target.value)));
+  on('sTime', (v) => { sky.setHours(v); $('vTime').textContent = fmtH(v); });
+  on('sSens', (v) => { player.sens = v; $('vSens').textContent = v.toFixed(2); });
+  on('sFov', (v) => { player.baseFov = v; $('vFov').textContent = Math.round(v) + '°'; });
+  on('sVol', (v) => { audio.setVolume(v); $('vVol').textContent = Math.round(v * 100) + '%'; });
+  on('sDist', (v) => { setDist(v); $('vDist').textContent = v >= 1800 ? 'Max' : v + ' m'; });
+  on('sScale', (v) => { userPR = v; applyPR(); $('vScale').textContent = v.toFixed(2) + '×'; });
+  on('sGrass', (v) => { grass.shared.uDensity.value = v; $('vGrass').textContent = Math.round(v * 100) + '%'; });
+  const segOn = (id, fn) => document.querySelectorAll('#' + id + ' button').forEach((b) => b.addEventListener('click', () => { fn(parseFloat(b.dataset.v)); seg(id, parseFloat(b.dataset.v)); }));
+  segOn('segSpeed', (v) => { sky.paused = v === 0; if (v) sky.speed = v / 60; });
+  segOn('segWeather', (v) => { sky.setWeather(v); });
+  segOn('segShadow', (v) => { sky.shadows = v === 1; });
+  segOn('segHud', (v) => { ui.setFull(v === 1); try { localStorage.setItem('verdant.hud', v === 1 ? 'full' : 'min'); } catch (e) { /* ignore */ } });
+  try { if (localStorage.getItem('verdant.hud') === 'full') ui.setFull(true); } catch (e) { /* ignore */ }
+  $('bResume').addEventListener('click', resume);
+  $('bBag').addEventListener('click', () => { resume(); setTimeout(openBag, 30); });
+  { let armedM = 0; $('bMode').addEventListener('click', (e) => { if (!armedM) { armedM = 1; e.target.textContent = 'Click again to confirm'; setTimeout(() => { armedM = 0; e.target.textContent = 'Switch mode'; }, 3500); } else { try { localStorage.setItem('verdant.mode', game.mode === 'open' ? 'story' : 'open'); } catch (er) { /* ignore */ } const u = new URL(location.href); u.searchParams.delete('mode'); location.href = u.toString(); } }); }
+  segOn('segHorror', (v) => { haunt.setLevel(v); ui.toast(v ? 'Horror events: ' + (v < 1 ? 'mild' : 'full') : 'Horror events off'); });
+  $('bJournal').addEventListener('click', () => { resume(); setTimeout(openJournal, 30); });
+  { let armed = 0; $('bStory').addEventListener('click', (e) => { if (!armed) { armed = 1; e.target.textContent = 'Click again to confirm'; setTimeout(() => { armed = 0; e.target.textContent = 'Restart story'; }, 3500); } else { armed = 0; e.target.textContent = 'Restart story'; story.reset(); resume(); ui.toast('Story restarted'); } }); }
+  $('quest').addEventListener('click', () => { if (state === 'playing' && game.mode === 'story') openJournal(); });
+  $('eKeep').addEventListener('click', () => resume());
+  $('eAgain').addEventListener('click', () => { story.reset(); resume(); });
+  $('bPhoto').addEventListener('click', showShot);
+  $('bTele').addEventListener('click', () => {
+    const x = cab.x + Math.cos(cab.yaw) * 9, z = cab.z + Math.sin(cab.yaw) * 9;
+    vehicles.exit(true); if (dimension.dim) { dimension.setDim(0, true); game.forceTerrain = 1; for (const f of fields) f.update(x, z, true); } player.teleport(x, z, Math.atan2(-(cab.x - x), -(cab.z - z))); player.pitch = 0; resume();
+  });
+  if (isTouch) { $('mini').style.pointerEvents = 'auto'; $('mini').addEventListener('click', () => { if (state === 'playing') story.cycle(); }); }   // touch: tap the minimap to switch the tracked goal
+  if (isTouch) { // touch: tap the clock for the menu
+    $('clock').style.pointerEvents = 'auto'; $('clock').addEventListener('click', pause);
+  }
+
+  addEventListener('resize', () => { applyPR(); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); });
+
+  // ------------------------------------------------------------------ frame
+  const teal = new THREE.Color(0.03, 0.2, 0.22);
+  let wet = 0, perfT = 0, perfN = 0, caveAmt = 0;
+  const envV = { night: 0, day: 1, wet: 0 };
+  const cone = { cull: false, fx: 1, fz: 0, yaw: 0, half: 3 }, camDir = new THREE.Vector3(); let fieldI = 0, shadowTick = 0;
+  const cabI = cab;
+  function indoorsNow() {
+    const c = Math.cos(cabI.yaw), s = Math.sin(cabI.yaw), dx = player.pos.x - cabI.x, dz = player.pos.z - cabI.z;
+    const lx = dx * c + dz * s, lz = -dx * s + dz * c;
+    return Math.abs(lx) < 2.7 && Math.abs(lz) < 3.4 && player.pos.y - groundH(cabI.x, cabI.z) < 3.2;
+  }
+  function frame(dt, force) {
+    const sdt = state === 'playing' ? dt : 0;
+    U.uTime.value += sdt; setPlayerTime(U.uTime.value);
+    const psdt = game.dead ? 0 : sdt;
+    player.update(psdt);
+    if (game.cine) game.crash.update(sdt);
+    vehicles.update(psdt, U.uTime.value, envV);        // after the player so a driven camera is final before the sky, water and terrain follow it
+    heli.update(psdt, U.uTime.value);
+    const pos = player.pos, camPos = camera.position;
+    dimension.update(dt, state === 'playing');
+    if (dinos.shake > 0.0004 && dimension.dim) camPos.y += Math.sin(U.uTime.value * 63) * dinos.shake;
+    { const sk = Math.max(weapons.shake || 0, game.shakeT || 0); if (sk > 0.004) { camPos.x += (Math.random() - 0.5) * sk * 0.5; camPos.y += (Math.random() - 0.5) * sk * 0.5; } game.shakeT = Math.max(0, (game.shakeT || 0) - dt * 1.5); }
+    if (haunt.shake > 0.002) { camPos.x += (Math.random() - 0.5) * haunt.shake; camPos.y += (Math.random() - 0.5) * haunt.shake; }
+    U.uPlayer.value.copy(pos);
+    const t = U.uTime.value, wth = sky.weather;
+    U.uWind.value.set(0.82, 0.38, 0.28 + 0.55 * wth + 0.12 * Math.sin(t * 0.13) + 0.06 * Math.sin(t * 0.71));
+    sky.under = player.underwater;
+    if (game.forceCave != null) caveAmt = game.forceCave;
+    caveAmt += (sites.caveAmount(pos.x, pos.y - player.eye, pos.z) - caveAmt) * Math.min(1, (sdt || 0.016) * 4); sky.cave = Math.max(caveAmt, (game.darkAmt || 0) * 0.5);
+    FX.pxScale.value = renderer.domElement.height / (2 * Math.tan(camera.fov * Math.PI / 360));
+    sky.update(sdt, camera, pos);
+    const e = sky.state.e || 0;
+    const night = 1 - smoothstep(-0.12, 0.02, e), day = smoothstep(0.02, 0.22, e);
+    if (player.underwater) { sky.scene.fog.color.copy(teal).multiplyScalar(0.25 + 0.75 * day); }
+    wet += (clamp((wth - 0.5) * 2, 0, 1) - wet) * Math.min(1, sdt * (wth > 0.5 ? 0.15 : 0.03)); U.uWet.value = wet;
+    const a = U.uAmbient.value;
+    structures.update(t, { night, amb: [a.x, a.y, a.z] });
+    sites.update(t, { night }); dinoWorld.update(t, { night }); ruins.update(t, { night, x: pos.x, z: pos.z });
+    { const am = [a.x, a.y, a.z]; volcano.update(t, night, am); }
+    pool.update(camPos, sdt || 0.016);
+    { const fz = force || game.forceTerrain; game.forceTerrain = 0; terrain.update(pos, fz ? 999 : 4); }
+    {   // vegetation: rebuild at most one LOD field per frame, and only for what the camera can actually see
+      camera.getWorldDirection(camDir); const hl = Math.hypot(camDir.x, camDir.z) || 1;
+      const half = Math.atan(Math.tan(camera.fov * Math.PI / 360) * camera.aspect) + 0.6;
+      cone.cull = Math.abs(camDir.y) < 0.92 && half < 2.5 && !DBG.has('nocull'); cone.fx = camDir.x / hl; cone.fz = camDir.z / hl; cone.yaw = Math.atan2(camDir.z, camDir.x); cone.half = half;
+      if (force) { for (const f of fields) f.update(pos.x, pos.z, true); }
+      else for (let k = 0; k < fields.length; k++) { const f = fields[(fieldI + k) % fields.length]; if (f.needs(pos.x, pos.z, cone)) { f.update(pos.x, pos.z, false, cone); fieldI = (fieldI + k + 1) % fields.length; break; } }
+    }
+    water.update(camera, sky);
+    const indoors = indoorsNow() || caveAmt > 0.6;
+    envV.night = night; envV.day = day; envV.wet = wet;
+    fauna.update(t, sdt, camera, { day, night, weather: wth, indoors, speed: player.speed });
+    {
+      const sv = player.seated, tgt = sv ? { x: sv.p.x, z: sv.p.z, y: sv.p.y, speed: sv.speed, crouch: 0, inVehicle: true, vx: sv.v.x, vz: sv.v.z } : { x: pos.x, z: pos.z, y: pos.y, speed: player.speed, crouch: player.crouch, inVehicle: false, vx: player.vel.x, vz: player.vel.z };
+      alertCool -= sdt;
+      if (dimension.dim) dinos.update(t, sdt, tgt, { dead: game.dead, indoors }); else { animals.update(t, sdt, tgt, { dead: game.dead, indoors }); wraiths.update(sdt, { alive: !game.dead, night, t }); }
+      darkfx.update(t, camPos, dimension.mix != null ? dimension.mix : (dimension.dim ? 1 : 0), pos);
+      { const sp = player.seated ? player.seated.p : pos, fy = player.seated ? sp.y : pos.y - player.eye; pickups.update(t, sdt, { x: sp.x, y: fy, z: sp.z, alive: !game.dead }); game.nightK = night; story.update(t, sdt, { x: sp.x, y: fy, z: sp.z, alive: !game.dead });
+        haunt.update(sdt, t, { night, weather: wth, caveAmt, seated: !!player.seated, dead: game.dead, dim: dimension.dim, paused: state !== 'playing', zones: dimension.dim ? null : hauntZones, boss: false });
+        if (endingPending && state === 'playing') { endingPending = false; state = 'map'; player.active = false; player.keys.clear(); if (document.pointerLockElement) document.exitPointerLock(); document.documentElement.style.cursor = ''; story.showEnding(); }
+        if (!game.dead && state === 'playing') {
+          const lv = volcano.inLava(sp.x, sp.z, fy);
+          if (game.mode === 'open') { if ((lv || volcano.onRiver(sp.x, sp.z, fy)) && !player.seated) { player.vel.y = Math.max(player.vel.y, 9); player.grounded = false; if (U.uTime.value - (game.sizT || 0) > 1.2) { game.sizT = U.uTime.value; audio.sizzle(); ui.toast('The lava throws you back: you cannot die in Open World', 1800); } } }
+          else if (lv) { health.hp = 0; health.flash = 1; audio.sizzle(); die('lava'); }
+          else if (volcano.onRiver(sp.x, sp.z, fy)) { health.hp = Math.max(0, health.hp - 55 * sdt); health.since = 0; health.flash = Math.max(health.flash, 0.7); if (U.uTime.value - (game.sizT || 0) > 0.9) { game.sizT = U.uTime.value; audio.sizzle(); ui.toast('Lava! Get off the lava flow!', 1200); } if (health.hp <= 0) die('lava'); } } }
+      health.inv = Math.max(0, health.inv - sdt); health.since += sdt;
+      if (!game.dead && health.hp < health.max && health.since > 8) health.hp = Math.min(health.max, health.hp + 5 * sdt);
+      health.flash = Math.max(0, health.flash - sdt * 1.8);
+      $('hurt').style.opacity = clamp(health.flash * 0.9 + (health.hp < 35 ? (35 - health.hp) / 35 * 0.45 : 0), 0, 1);
+      const hpEl = $('hp'); hpEl.classList.toggle('show', health.hp < health.max - 0.5 || health.since < 2.5); $('hpBar').style.width = (health.hp / health.max * 100).toFixed(1) + '%';
+      if (game.dead) { health.deadT += dt; if (health.deadT > 3.6) respawn(); }
+    }
+    $('rainfx').style.opacity = indoors ? 0 : clamp((wth - 0.5) * 1.4, 0, 0.6);
+    if (state === 'playing') {
+      const i = Math.round((pos.x + HALF) / CELL), j = Math.round((pos.z + HALF) / CELL);
+      const forest = world.ctrl[(clamp(j, 0, W - 1) * W + clamp(i, 0, W - 1)) * 4] / 255;
+      const fp = world.pois.campfire;
+      audio.update(dt, { px: pos.x, pz: pos.z, py: pos.y, yaw: player.yaw, veh: game.vehicleAudio || null, heli: game.heliAudio || null, night, day, rain: wth, wind: 0.3 + 0.4 * wth, forest, fireDist: Math.hypot(pos.x - fp.x, pos.z - fp.z), under: player.underwater, speed: player.speed, indoors, inWater: player.depth > 0.3, volc: volcano.nearness(pos.x, pos.z), lava: Math.pow(volcano.nearness(pos.x, pos.z), 2), dim: dimension.mix });
+    }
+    ui.update(dt, {});
+    waypoint.update(dt, t, state === 'playing' && !game.dead && game.mode === 'story');
+    weapons.update(dt, t, { active: state === 'playing' && !player.seated && !game.dead, speed: player.speed, game, vehicleHud: !!player.seated });
+    if (isTouch) $('tFire').classList.toggle('hidden', !(state === 'playing' && !player.seated && weapons.has()));
+    if (game.skipRender) return;
+    { const sh = sky.sun.shadow, fast = player.seated || player.speed > 7 || force; shadowTick++; renderer.shadowMap.needsUpdate = !sh.map || fast || DBG.has('noshthr') || (shadowTick & 1) === 0; }
+    renderer.render(scene, camera);
+    weapons.render(renderer);
+  }
+  game.frame = frame;
+  game.setCam = (x, y, z, yw, pt) => { player.pos.set(x, y, z); player.yaw = yw; player.pitch = pt; player.vel.set(0, 0, 0); };
+  game.setTime = (h) => { sky.setHours(h); sky.paused = true; };
+  // warm up (compiles shaders, builds terrain around the spawn)
+  terrain.update(player.pos, 999, true);
+  for (let i = 0; i < 2; i++) { for (const f of fields) f.update(player.pos.x, player.pos.z, true); frame(0, true); }
+  // compile every shader now, including the lost world and distant ruins (hidden at the moment), so nothing stalls the first time it appears
+  setProgress(0.97, 'Preparing shaders'); await yieldUI();
+  if (!params.has('nopre')) {
+    const hid = []; scene.traverse((o) => { if (!o.visible) hid.push(o); }); hid.forEach((o) => { o.visible = true; });
+    try { await (renderer.compileAsync ? renderer.compileAsync(scene, camera) : Promise.resolve(renderer.compile(scene, camera))); } catch (e) { console.warn('compile', e); }
+    hid.forEach((o) => { o.visible = false; });
+  }
+  window.__ready = true;
+  console.log('instances', 'trees', place.trees.length / 6, 'rocks', place.rocks.length / 6);
+
+  // ------------------------------------------------------------------ main loop (+ adaptive resolution)
+  // Resizing the canvas wipes its drawing buffer, so it must happen BEFORE a frame is drawn, never after it
+  // (resizing right after render() presented one blank frame each time: that was the flicker every few seconds).
+  // Steps are quantised, going back up needs several calm seconds, and a step that bounces straight back down
+  // sets a ceiling so the resolution settles instead of hunting between two sizes.
+  let last = performance.now(), prWant = autoScale, calmT = 0, clk = 0, lastUp = -99, ceilS = 1, ceilT = 0;
+  game.perf = { get scale() { return autoScale; }, set: (s) => { prWant = s; } };
+  const loop = (now) => {
+    requestAnimationFrame(loop);
+    const dt = clamp((now - last) / 1000, 0, 0.05); last = now;
+    if (window.__manual || state === 'ready') return;
+    if (prWant !== autoScale) { autoScale = prWant; applyPR(); }
+    frame(dt, false);
+    perfT += dt; perfN++; clk += dt;
+    if (perfT > 2 && state === 'playing') {
+      const ms = perfT / perfN * 1000, win = perfT; perfT = 0; perfN = 0;
+      if (ms > 21.5 && autoScale > 0.5) {
+        prWant = Math.max(0.5, Math.round((autoScale - (ms > 40 ? 0.2 : 0.1)) * 10) / 10); calmT = 0; ceilT = clk;
+        if (clk - lastUp < 25) ceilS = prWant;
+      } else if (ms < 17.4 && autoScale < ceilS) {
+        calmT += win;
+        if (calmT >= 6) { prWant = Math.min(ceilS, Math.round((autoScale + 0.1) * 10) / 10); calmT = 0; lastUp = clk; }
+      } else calmT = 0;
+      if (ceilS < 1 && clk - ceilT > 75) { ceilS = Math.min(1, ceilS + 0.1); ceilT = clk; }
+    }
+  };
+  requestAnimationFrame(loop);
+}

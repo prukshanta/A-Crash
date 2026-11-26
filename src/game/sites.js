@@ -1,0 +1,385 @@
+// Explorable sites: ancient temple and hidden cave.
+import { makePortal } from './portal.js';
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { world, groundH, caveShape, CAVE_LEN } from './world.js';
+import { mulberry32, vnoise, clamp } from './noise.js';
+import { boxG, cylG, Parts, texClone } from './structures.js';
+import { makeTorch } from './fx.js';
+
+const sm = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const TAU = Math.PI * 2;
+
+// ---------------------------------------------------------------- textures
+function glyphTexture() {
+  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 128; const c = cv.getContext('2d');
+  c.clearRect(0, 0, 512, 128); c.strokeStyle = '#f2c46a'; c.fillStyle = '#f2c46a'; c.lineWidth = 5; c.lineCap = 'round'; c.lineJoin = 'round';
+  const R = mulberry32(5);
+  for (let i = 0; i < 8; i++) {
+    const x = 32 + i * 62, y = 64; c.save(); c.translate(x, y);
+    const k = (R() * 6) | 0;
+    c.beginPath();
+    if (k === 0) { c.arc(0, 0, 18, 0, TAU); c.moveTo(0, -18); c.lineTo(0, 18); }
+    else if (k === 1) { c.moveTo(-18, 18); c.lineTo(0, -20); c.lineTo(18, 18); c.closePath(); c.moveTo(0, -4); c.lineTo(0, 18); }
+    else if (k === 2) { for (let a = 0; a < 7; a += 0.2) c.lineTo(Math.cos(a) * (3 + a * 3), Math.sin(a) * (3 + a * 3)); }
+    else if (k === 3) { c.rect(-16, -16, 32, 32); c.moveTo(-16, 0); c.lineTo(16, 0); c.moveTo(0, -16); c.lineTo(0, 16); }
+    else if (k === 4) { c.moveTo(-18, -14); c.lineTo(18, -14); c.moveTo(-18, 0); c.lineTo(18, 0); c.moveTo(-18, 14); c.lineTo(18, 14); c.moveTo(0, -20); c.lineTo(0, 20); }
+    else { c.arc(-8, 0, 12, 0, TAU); c.moveTo(20, 0); c.arc(8, 0, 12, 0, TAU); }
+    c.stroke(); c.restore();
+  }
+  c.lineWidth = 3; c.strokeRect(6, 18, 500, 92);
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4; return t;
+}
+function signTexture(text, w = 1024, h = 256) {
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h; const c = cv.getContext('2d');
+  c.fillStyle = '#3a2a1c'; c.fillRect(0, 0, w, h); c.strokeStyle = '#d9b87a'; c.lineWidth = 10; c.strokeRect(10, 10, w - 20, h - 20);
+  for (let i = 0; i < 700; i++) { c.fillStyle = `rgba(${40 + Math.random() * 50},${30 + Math.random() * 30},20,.25)`; c.fillRect(Math.random() * w, Math.random() * h, 40 + Math.random() * 60, 2); }
+  c.fillStyle = '#f3e3b8'; c.font = 'bold 120px Georgia, serif'; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(text, w / 2, h / 2 + 6);
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4; return t;
+}
+
+
+// ---------------------------------------------------------------- baked stone textures (cut sandstone blocks + rough cave rock)
+function bakeStone(mode, seed) {
+  const N = 256, hgt = new Float32Array(N * N), cv = document.createElement('canvas'); cv.width = cv.height = N;
+  const c = cv.getContext('2d'), img = c.createImageData(N, N), d = img.data;
+  const n1 = (x, y, f, sd) => vnoise(x * f, y * f, sd);
+  const tn = (u, v, f, sd) => (1 - u) * (1 - v) * n1(u, v, f, sd) + u * (1 - v) * n1(u - 1, v, f, sd) + (1 - u) * v * n1(u, v - 1, f, sd) + u * v * n1(u - 1, v - 1, f, sd);
+  const fb = (u, v, f, sd) => tn(u, v, f, sd) * 0.55 + tn(u, v, f * 2, sd + 1) * 0.3 + tn(u, v, f * 4, sd + 2) * 0.15;
+  const hs3 = (a, b, sd) => { const t = Math.sin(a * 127.1 + b * 311.7 + sd * 74.7) * 43758.5453; return t - Math.floor(t); };
+  const vor = (u, v, cells, sd) => {
+    const x = u * cells, y = v * cells, ix = Math.floor(x), iy = Math.floor(y); let f1 = 9, f2 = 9, id = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const cx = ix + dx, cy = iy + dy, wx = ((cx % cells) + cells) % cells, wy = ((cy % cells) + cells) % cells;
+      const d = Math.hypot(cx + hs3(wx, wy, sd) - x, cy + hs3(wx, wy, sd + 1) - y);
+      if (d < f1) { f2 = f1; f1 = d; id = hs3(wx, wy, sd + 2); } else if (d < f2) f2 = d;
+    }
+    return [f1, f2, id];
+  };
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const u = x / N, v = y / N, i = y * N + x, g = fb(u, v, 5, seed), g2 = fb(u, v, 11, seed + 7);
+    let h, r, gg, b;
+    if (mode === 'blocks') {
+      const rows = 4, cols = 2, row = Math.floor(v * rows), off = (row % 2) * 0.5, uu = u * cols + off, col = Math.floor(uu), fu = uu - col, fv = v * rows - row;
+      const du = Math.min(fu, 1 - fu) * 0.9, dv = Math.min(fv, 1 - fv) * 0.45, e = Math.min(du, dv), m = sm(0.012, 0.05, e);
+      const hs = Math.abs(Math.sin(row * 12.9898 + (col % cols) * 78.233) * 43758.5453) % 1, k = (0.8 + 0.3 * hs) * (0.72 + 0.5 * g) * (0.9 + 0.2 * g2);
+      const moss = sm(0.58, 0.78, fb(u, v, 4, seed + 20)) * (0.4 + 0.6 * (1 - fv)) * 0.85;
+      r = 200 * k; gg = 184 * k; b = 150 * k;
+      r += (84 - r) * moss; gg += (112 - gg) * moss; b += (56 - b) * moss;
+      const mortar = 1 - m; r = r * (1 - mortar * 0.55); gg = gg * (1 - mortar * 0.55); b = b * (1 - mortar * 0.5);
+      h = m * 0.85 + 0.15 * g2 - (e < 0.03 ? 0.0 : 0) + 0.05 * hs;
+    } else {
+      const vo = vor(u, v, 6, seed), edge = vo[1] - vo[0], cr = 1 - sm(0.0, 0.09, edge), plate = 0.8 + 0.35 * vo[2], strata = 0.5 + 0.5 * Math.sin(v * 38 + g * 6);
+      const k = (0.62 + 0.55 * g) * plate * (0.92 + 0.14 * strata) * (1 - cr * 0.42);
+      r = 172 * k; gg = 160 * k; b = 142 * k; h = sm(0.0, 0.5, edge) * 0.55 + g * 0.35 + 0.1 * g2;
+    }
+    hgt[i] = h; d[i * 4] = clamp(r, 0, 255); d[i * 4 + 1] = clamp(gg, 0, 255); d[i * 4 + 2] = clamp(b, 0, 255); d[i * 4 + 3] = 255;
+  }
+  c.putImageData(img, 0, 0);
+  const albedo = new THREE.CanvasTexture(cv); albedo.colorSpace = THREE.SRGBColorSpace; albedo.wrapS = albedo.wrapT = THREE.RepeatWrapping; albedo.anisotropy = 4;
+  const nc = document.createElement('canvas'); nc.width = nc.height = N; const nx = nc.getContext('2d'), ni = nx.createImageData(N, N), nd = ni.data, S = mode === 'blocks' ? 5 : 4;
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const hx = hgt[y * N + ((x + 1) % N)] - hgt[y * N + ((x + N - 1) % N)], hy = hgt[((y + 1) % N) * N + x] - hgt[((y + N - 1) % N) * N + x];
+    const ax = -hx * S, ay = hy * S, l = Math.hypot(ax, ay, 1), i = (y * N + x) * 4;
+    nd[i] = (ax / l * 0.5 + 0.5) * 255; nd[i + 1] = (ay / l * 0.5 + 0.5) * 255; nd[i + 2] = (1 / l * 0.5 + 0.5) * 255; nd[i + 3] = 255;
+  }
+  nx.putImageData(ni, 0, 0);
+  const normal = new THREE.CanvasTexture(nc); normal.wrapS = normal.wrapT = THREE.RepeatWrapping; normal.anisotropy = 4;
+  return { albedo, normal };
+}
+
+// ---------------------------------------------------------------- loft helper (grid of rings -> indexed geometry)
+function loftGeo(rings, closeU = false) {
+  const nu = rings.length, nk = rings[0].length, pos = new Float32Array(nu * nk * 3), uv = new Float32Array(nu * nk * 2), idx = [];
+  let acc = 0;
+  for (let i = 0; i < nu; i++) {
+    let arc = 0;
+    for (let k = 0; k < nk; k++) {
+      const p = rings[i][k]; pos.set(p, (i * nk + k) * 3);
+      if (k > 0) { const q = rings[i][k - 1]; arc += Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]); }
+      uv[(i * nk + k) * 2] = arc / 3.2; uv[(i * nk + k) * 2 + 1] = i * 0.42;
+    }
+  }
+  for (let i = 0; i < nu - 1; i++) for (let k = 0; k < nk - 1; k++) {
+    const a = i * nk + k, b = a + 1, c = a + nk, d = c + 1; idx.push(a, c, b, b, c, d);
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('uv', new THREE.BufferAttribute(uv, 2)); g.setIndex(idx); g.computeVertexNormals();
+  return g;
+}
+
+export function buildSites(scene, ctx) {
+  const { bt, pool, S } = ctx;
+  const out = { items: [], portals: [], update() { }, caveAmount: () => 0 };
+  const blocks = bakeStone('blocks', 11), rockT = bakeStone('rock', 23);
+  const stoneBase = blocks.albedo, stoneN = blocks.normal;
+  const mats = {
+    stone: new THREE.MeshStandardMaterial({ map: blocks.albedo, normalMap: blocks.normal, roughness: 0.95 }),
+    dark: new THREE.MeshStandardMaterial({ map: blocks.albedo, normalMap: blocks.normal, color: 0x9a948a, roughness: 0.96 }),
+    moss: new THREE.MeshStandardMaterial({ color: 0x4f6b33, roughness: 1 }),
+    gold: new THREE.MeshStandardMaterial({ color: 0xc89a30, emissive: 0xd8a030, emissiveIntensity: 0.55, roughness: 0.35, metalness: 0.8 }),
+    wood: new THREE.MeshStandardMaterial({ map: bt.planks.albedo, normalMap: bt.planks.normal, color: 0xffffff, roughness: 0.95, side: THREE.DoubleSide }),
+    woodDark: new THREE.MeshStandardMaterial({ map: bt.planks.albedo, normalMap: bt.planks.normal, color: 0xb8a690, roughness: 1, side: THREE.DoubleSide }),
+    rock: new THREE.MeshStandardMaterial({ map: rockT.albedo, normalMap: rockT.normal, roughness: 1, vertexColors: true, side: THREE.DoubleSide }),
+    rockIn: new THREE.MeshStandardMaterial({ map: rockT.albedo, normalMap: rockT.normal, color: 0xd0c8bc, roughness: 0.92, vertexColors: true, side: THREE.DoubleSide }),
+    black: new THREE.MeshStandardMaterial({ color: 0x2a2a2d, roughness: 0.9 }),
+    boulder: new THREE.MeshStandardMaterial({ map: rockT.albedo, normalMap: rockT.normal, color: 0xc4bcae, roughness: 1 }),
+  };
+  const glyphMat = new THREE.MeshStandardMaterial({ map: glyphTexture(), emissiveMap: null, color: 0x201810, emissive: 0xf2c46a, emissiveIntensity: 0.4, transparent: true, alphaTest: 0.3, roughness: 1, side: THREE.DoubleSide });
+  glyphMat.emissiveMap = glyphMat.map;
+  const tickers = [];
+
+  const cast = (m, c = true, r = true) => { m.castShadow = c; m.receiveShadow = r; return m; };
+  const addMerged = (parent, P, key, mat, cs = true) => { const m = P.mesh(key, mat, cs); if (m) parent.add(m); return m; };
+
+  // =============================================================== ANCIENT TEMPLE
+  {
+    const tp = world.pois.temple, h0 = tp.y, phi = tp.yaw, c = Math.cos(phi), s = Math.sin(phi);
+    const Wd = (lx, lz) => [tp.x + lx * c - lz * s, tp.z + lx * s + lz * c];
+    const g = new THREE.Group(); g.position.set(tp.x, h0, tp.z); g.rotation.y = -phi; scene.add(g);
+    const P = new Parts(), R = mulberry32(31);
+    const box = (key, x, y0, z, w, h, d, ry = 0, tile = 1.6) => P.add(key, boxG(w, h, d, tile), x, y0 + h / 2, z, 0, ry, 0);
+    const col = (lx, lz, hx, hz, top) => { const [x, z] = Wd(lx, lz); S.colBoxes.push({ x, z, hx, hz, c, s, br: Math.hypot(hx, hz), top: h0 + top }); };
+    const circ = (lx, lz, r, top) => { const [x, z] = Wd(lx, lz); S.colCircles.push({ x, z, r, top: h0 + top }); };
+    const floor = (lx, lz, hx, hz, y) => { const [x, z] = Wd(lx, lz); S.floors.push({ x, z, hx, hz, c, s, y: h0 + y, br: Math.hypot(hx, hz) }); };
+    // pyramid tiers
+    const tiers = [[30, 1.6], [22, 5.2], [14, 8.8]];
+    tiers.forEach(([w, top], i) => {
+      box('stone', 0, -0.9, 0, w, top + 0.9, w, 0, 1.8);
+      box('dark', 0, top - 0.42, 0, w + 0.9, 0.42, w + 0.9, 0, 1.2);   // cornice
+      col(0, 0, w / 2, w / 2, top); floor(0, 0, w / 2, w / 2, top);
+      // moss on the tops
+      for (let k = 0; k < 7; k++) { const mw = 1 + R() * 2.4, mx = (R() - 0.5) * (w - 2), mz = (R() - 0.5) * (w - 2); box('moss', mx, top + 0.01, mz, mw, 0.05, mw * (0.5 + R() * 0.8), R() * 3); }
+    });
+    // main stairway (a wedge of steps climbing all three tiers)
+    const N = 40, runTot = 17, riseTot = 8.8, run = runTot / N, rise = riseTot / N;
+    for (let i = 0; i < N; i++) {
+      const x = 24 - (i + 0.5) * run, top = (i + 1) * rise;
+      box('stone', x, -0.9, 0, run + 0.02, top + 0.9, 6.2, 0, 1.6);
+      box('dark', x, 0, 3.55, run + 0.02, top + 0.75, 0.55, 0, 1.2); box('dark', x, 0, -3.55, run + 0.02, top + 0.75, 0.55, 0, 1.2);
+    }
+    { const [x, z] = Wd(15.5, 0); S.ramps.push({ x, z, hx: 8.5, hz: 3.0, c: Math.cos(phi + Math.PI), s: Math.sin(phi + Math.PI), y0: h0 + 0.11, y1: h0 + 8.8, br: Math.hypot(8.5, 3.0) }); }
+    // shrine on the summit
+    const T = 8.8, wallH = 4.4;
+    box('stone', -4.05, T, 0, 0.9, wallH, 9, 0, 1.6); box('stone', 0, T, 4.05, 9, wallH, 0.9, 0, 1.6); box('stone', 0, T, -4.05, 9, wallH, 0.9, 0, 1.6);
+    box('stone', 4.05, T, 2.9, 0.9, wallH, 3.2, 0, 1.6); box('stone', 4.05, T, -2.9, 0.9, wallH, 3.2, 0, 1.6); box('dark', 4.05, T + 3.3, 0, 1.1, 1.1, 3.0, 0, 1.2);
+    box('dark', 0, T + wallH, 0, 10.6, 0.7, 10.6, 0, 1.4);
+    col(-4.05, 0, 0.45, 4.5, T + wallH); col(0, 4.05, 4.5, 0.45, T + wallH); col(0, -4.05, 4.5, 0.45, T + wallH); col(4.05, 2.9, 0.45, 1.6, T + wallH); col(4.05, -2.9, 0.45, 1.6, T + wallH);
+    for (const sz of [-1, 1]) { box('dark', 4.9, T, sz * 1.65, 0.8, 4.2, 0.8, 0, 1.0); circ(4.9, sz * 1.65, 0.45, T + 4.2); }
+    const cap = new THREE.ConeGeometry(7.6, 3.6, 4, 1, false); cap.rotateY(Math.PI / 4); cap.translate(0, T + wallH + 0.7 + 1.8, 0);
+    { const uv = cap.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 4, uv.getY(i) * 2); (P.m.dark = P.m.dark || []).push(cap); }
+    box('dark', -2.6, T, -3.0, 1.0, 1.0, 1.0, 0, 1.0); circ(-2.6, -3.0, 0.7, T + 1.0);   // small plinth (an item rests on it)
+    box('dark', -3.0, T, 0, 3.6, 0.2, 4.2, 0, 1.2);                                         // dais under the portal
+    col(-3.3, 1.95, 0.35, 0.3, T + 4.2); col(-3.3, -1.95, 0.35, 0.3, T + 4.2);             // portal ring posts
+    // glyph panels
+    const glyphGeo = (w, h) => new THREE.PlaneGeometry(w, h);
+    const glyphs = new THREE.Group(); g.add(glyphs);
+    const gp = (x, y, z, ry, w = 4.4, h = 1.1) => { const m = new THREE.Mesh(glyphGeo(w, h), glyphMat); m.position.set(x, y, z); m.rotation.y = ry; glyphs.add(m); return m; };
+    gp(-3.56, T + 2.2, 0, Math.PI / 2, 6.4, 1.6);
+    for (const sz of [-1, 1]) { gp(11.02, 4.0, sz * 6.7, Math.PI / 2); gp(7.02, 7.5, sz * 4.4, Math.PI / 2, 3.0, 0.8); gp(15.02, 0.9, sz * 9, Math.PI / 2, 5, 0.9); }
+    // guardian statues beside the stair foot, braziers
+    for (const sz of [-1, 1]) {
+      const x = 21.5, z = sz * 8;
+      box('dark', x, -0.5, z, 2.6, 1.9, 2.6, 0, 1.2); box('stone', x, 1.4, z, 1.7, 2.6, 1.2, 0, 1.2); box('stone', x + 0.1, 4.0, z, 1.05, 1.05, 1.0, 0, 1.0);
+      box('dark', x - 0.1, 3.9, z - 0.95, 0.4, 2.2, 0.55, 0, 1.0); box('dark', x - 0.1, 3.9, z + 0.95, 0.4, 2.2, 0.55, 0, 1.0);
+      const crown = new THREE.ConeGeometry(0.85, 1.2, 4, 1); crown.rotateY(Math.PI / 4); P.add('dark', crown, x + 0.1, 5.65, z);
+      circ(x, z, 1.5, 5.2);
+      const eye = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.12, 0.62), mats.gold); eye.position.set(x + 0.62, 4.25, z); g.add(eye);
+      // brazier
+      const bz = sz * 3.9, bx = 26.4;
+      box('dark', bx, -0.3, bz, 0.9, 1.3, 0.9, 0, 1.0); const bowl = new THREE.CylinderGeometry(0.7, 0.4, 0.4, 10); P.add('black', bowl, bx, 1.2, bz); circ(bx, bz, 0.6, 1.6);
+      makeTorch(g, bx, 1.35, bz, 2.1);
+      const L = pool.add(0xff9040, 18, 1.6, g, bx, 2.2, bz); L.intensity = 6; tickers.push((t) => { L.intensity = (5 + 2.5 * ctxNight.v) * (0.88 + 0.12 * Math.sin(t * 13 + sz) * Math.sin(t * 5.1)); });
+    }
+    // causeway with pillars
+    for (let i = 0; i < 9; i++) {
+      const x0 = 28 + i * 4.4, [wx, wz] = Wd(x0 + 2.2, 0), gy = groundH(wx, wz) - h0;
+      box('stone', x0 + 2.2, gy - 0.55, 0, 4.5, 0.62, 5.6, 0, 1.4);
+    }
+    for (let i = 0; i < 8; i++) for (const sz of [-1, 1]) {
+      const x = 29.5 + i * 4.6, z = sz * 4.6, [wx, wz] = Wd(x, z), gy = groundH(wx, wz) - h0, broken = (i * 3 + (sz > 0 ? 1 : 0)) % 5 === 2;
+      const h = broken ? 1.8 + R() * 1.0 : 5.2;
+      const cyl = new THREE.CylinderGeometry(0.52, 0.62, h + 0.8, 10); { const uv = cyl.attributes.uv; for (let q = 0; q < uv.count; q++) uv.setXY(q, uv.getX(q) * 4, uv.getY(q) * h / 1.8); }
+      P.add('stone', cyl, x, gy - 0.8 + (h + 0.8) / 2, z);
+      box('dark', x, gy - 0.8, z, 1.5, 0.5, 1.5, 0, 1.0);
+      if (!broken) box('dark', x, gy + h - 0.3, z, 1.4, 0.55, 1.4, 0, 1.0); else { const drum = new THREE.CylinderGeometry(0.5, 0.55, 1.4, 9); P.add('stone', drum, x + 1.2, gy + 0.5, z + sz * 0.9, 0, 0, Math.PI / 2 + 0.2); }
+      circ(x, z, 0.7, broken ? 3 : 6);
+    }
+    // stelae + fallen blocks on the plaza
+    for (const [lx, lz] of [[-21, 10], [-21, -10], [4, 24], [4, -24], [-8, 21]]) {
+      const ry = Math.atan2(-lx, -lz), [wx, wz] = Wd(lx, lz), gy = groundH(wx, wz) - h0;
+      box('dark', lx, gy - 0.4, lz, 1.5, 3.9, 0.55, ry, 1.4); circ(lx, lz, 0.9, 4);
+      const m = new THREE.Mesh(glyphGeo(1.1, 1.1), glyphMat); m.position.set(lx + Math.sin(ry) * 0.29, gy + 2.2, lz + Math.cos(ry) * 0.29); m.rotation.y = ry; glyphs.add(m);
+    }
+    for (let k = 0; k < 16; k++) { const a = R() * TAU, r = 18 + R() * 20, lx = Math.cos(a) * r, lz = Math.sin(a) * r, [wx, wz] = Wd(lx, lz), gy = groundH(wx, wz) - h0, sz = 0.6 + R() * 1.3; box(R() < 0.5 ? 'stone' : 'dark', lx, gy - 0.2, lz, sz * 1.4, sz * 0.8, sz, R() * 3, 1.2); circ(lx, lz, sz * 0.6, 1.0); }
+    addMerged(g, P, 'stone', mats.stone); addMerged(g, P, 'dark', mats.dark); addMerged(g, P, 'moss', mats.moss, false); addMerged(g, P, 'black', mats.black);
+    // interior: relic + torches + light
+    // the gateway to the dinosaur world: a standing ring against the back wall of the shrine, facing the stairs
+    {
+      const pt = makePortal({ radius: 1.65, stone: mats.dark }); pt.group.position.set(-3.25, T + 2.2, 0); pt.group.rotation.y = Math.PI / 2; g.add(pt.group);
+      const [px, pz] = Wd(-3.25, 0), pl = pool.add(0x8a64ff, 20, 1.4, g, -2.2, T + 2.2, 0); pl.intensity = 14;
+      out.portals.push({ id: 'temple', x: px, y: h0 + T + 2.2, z: pz, nx: c, nz: s, r: 1.65, dest: 'dino' });
+      const gate = { fx: pt, lit: true, x: px, y: h0 + T + 2.2, z: pz, r: 1.65 };       // story: the portal sleeps until the altar is complete
+      tickers.push((t) => { pt.disc.visible = pt.sparks.visible = gate.lit; pt.update(t, ctxNight.v); pl.intensity = gate.lit ? 12 + 4 * Math.sin(t * 3.1) * Math.sin(t * 1.3) + 6 * ctxNight.v : 0.8; });
+      out.temple = { gate, at: (lx, ly, lz) => { const [x, z] = Wd(lx, lz); return { x, y: h0 + T + ly, z }; }, top: h0 + T, stairFoot: () => { const [x, z] = Wd(27, 0); return { x, z, y: groundH(x, z) }; } };
+    }
+    for (const sz of [-1, 1]) { const b = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.18, 0.18), mats.dark); b.position.set(-3.55, T + 2.1, sz * 2.7); g.add(b); makeTorch(g, -3.5, T + 2.28, sz * 2.7, 1.0); }
+    const sL = pool.add(0xffb060, 16, 1.6, g, -1.6, T + 2.8, 0); sL.intensity = 9;
+    tickers.push((t) => { sL.intensity = (7 + 3 * ctxNight.v) * (0.92 + 0.08 * Math.sin(t * 9.3)); });
+    tickers.push((t) => { glyphMat.emissiveIntensity = 0.35 + 1.1 * ctxNight.v + 0.1 * Math.sin(t * 0.8); });
+    out.items.push({ id: 'temple', name: 'Ancient Temple', x: tp.x, z: tp.z, r: 38 });
+  }
+
+  // =============================================================== HIDDEN CAVE
+  {
+    const cv = world.pois.cave, h0 = cv.y, phi = cv.yaw, c = Math.cos(phi), s = Math.sin(phi);
+    const toW = (u, v) => [cv.x + u * c - v * s, cv.z + u * s + v * c];
+    const g = new THREE.Group(); g.position.set(cv.x, h0, cv.z); g.rotation.y = -phi; scene.add(g);
+    const R = mulberry32(77), K = 18;
+    const hullColor = (geo, moss) => {
+      const n = geo.attributes.normal, p = geo.attributes.position, col = new Float32Array(n.count * 3);
+      for (let i = 0; i < n.count; i++) {
+        const up = clamp(n.getY(i), 0, 1), nz = vnoise(p.getX(i) * 0.5 + 3, p.getZ(i) * 0.5, 91), m = moss ? clamp(sm(0.2, 0.7, up) * (0.8 + 0.6 * nz), 0, 1) : 0, b = 0.82 + 0.3 * vnoise(p.getX(i) * 0.8, p.getY(i) * 0.8 + p.getZ(i) * 0.3, 92);
+        col[i * 3] = (0.95 * (1 - m) + 0.3 * m) * b; col[i * 3 + 1] = (0.92 * (1 - m) + 0.55 * m) * b; col[i * 3 + 2] = (0.86 * (1 - m) + 0.24 * m) * b;
+      }
+      geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    };
+    // outer hill hull
+    const outerShape = (u) => {
+      const sh = caveShape(Math.min(u, CAVE_LEN)); let Wo = sh.w + 5.6, Ho = sh.h + 3.6 + 0.8 * Math.sin(u * 0.23);
+      if (u > CAVE_LEN) { const q = Math.sqrt(Math.max(0, 1 - ((u - CAVE_LEN) / 8) ** 2)); Wo = 5.6 * q; Ho = (sh.h + 3.6) * q; }
+      return { v: sh.v, Wo, Ho };
+    };
+    const ringOuter = (u) => {
+      const o = outerShape(u), pts = [];
+      pts.push([u, -0.8, o.v - o.Wo * 0.98]);
+      for (let k = 0; k <= K; k++) {
+        const a = Math.PI * k / K, lat = o.v - o.Wo * Math.cos(a), y = o.Ho * Math.pow(Math.sin(a), 0.82);
+        const amp = 0.9 * sm(0.0, 0.25, y), nx = vnoise(u * 0.23 + lat * 0.3, y * 0.3 + 5, 31) - 0.5, ny = vnoise(u * 0.19 + 8, lat * 0.27 + y * 0.3, 32) - 0.5;
+        pts.push([u + nx * amp * 1.2, y + ny * amp * 1.4, lat + (vnoise(lat * 0.4, u * 0.3, 33) - 0.5) * amp * 1.4]);
+      }
+      pts.push([u, -0.8, o.v + o.Wo * 0.98]); return pts;
+    };
+    const ringInner = (u) => {
+      const sh = caveShape(u), pts = [];
+      for (let k = 0; k <= K; k++) {
+        const a = Math.PI * k / K, lat = sh.v - sh.w * Math.cos(a), y = sh.h * Math.pow(Math.sin(a), 0.6) * (u < 0.01 ? 1 : 1);
+        const amp = 0.28 * sm(0.0, 0.4, y) * sm(0, 2, u), nz = vnoise(u * 0.5 + lat * 0.4, y * 0.5, 41) - 0.5;
+        pts.push([u, y + nz * amp * 1.3, lat + (vnoise(lat * 0.6 + 4, u * 0.5, 42) - 0.5) * amp * 1.5]);
+      }
+      return pts;
+    };
+    const outerRings = [], innerRings = [];
+    for (let u = 0; u < 52.01; u += 1.3) outerRings.push(ringOuter(Math.min(u, 52)));
+    for (let u = 0; u < CAVE_LEN + 0.01; u += 1.1) innerRings.push(ringInner(Math.min(u, CAVE_LEN)));
+    const outerGeo = loftGeo(outerRings); hullColor(outerGeo, true);
+    const innerGeo = loftGeo(innerRings); hullColor(innerGeo, false);
+    g.add(cast(new THREE.Mesh(outerGeo, mats.rock), true, true)); g.add(cast(new THREE.Mesh(innerGeo, mats.rockIn), false, true));
+    // portal face joining outer and inner arches at u = 0 (arch ring of outer minus inner)
+    {
+      const o = ringOuter(0).slice(1, -1), inn = ringInner(0), pos = [], idx = [];
+      for (let k = 0; k <= K; k++) { pos.push(...o[k]); pos.push(...inn[k]); }
+      for (let k = 0; k < K; k++) { const a = k * 2, b = a + 1, cc = a + 2, d = a + 3; idx.push(a, b, cc, cc, b, d); }
+      const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      const uv = []; for (let k = 0; k <= K; k++) { uv.push(k * 0.5, 0, k * 0.5, 1.2); } geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2)); geo.setIndex(idx); geo.computeVertexNormals(); hullColor(geo, false);
+      g.add(cast(new THREE.Mesh(geo, mats.rock), true, true));
+    }
+    // floor strip
+    {
+      const rows = [], N = Math.ceil(CAVE_LEN / 1.1), pos = [], uv = [], idx = [];
+      for (let i = 0; i <= N; i++) { const u = Math.min(i * 1.1, CAVE_LEN), sh = caveShape(u), w = sh.w + 0.2; for (let j = 0; j <= 4; j++) { const t = j / 4 * 2 - 1; pos.push(u, 0.04, sh.v + t * w); uv.push(u / 3, j * 0.5); } }
+      for (let i = 0; i < N; i++) for (let j = 0; j < 4; j++) { const a = i * 5 + j; idx.push(a, a + 1, a + 5, a + 1, a + 6, a + 5); }
+      const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2)); geo.setIndex(idx); geo.computeVertexNormals();
+      const fm = new THREE.MeshStandardMaterial({ map: rockT.albedo, normalMap: rockT.normal, color: 0x9a8a78, roughness: 1, side: THREE.DoubleSide });
+      const m = new THREE.Mesh(geo, fm); m.receiveShadow = true; g.add(m);
+    }
+    // colliders: solid rock slabs on either side of the passage
+    {
+      let prev = caveShape(0), pu = 0;
+      for (let u = 2; u <= CAVE_LEN + 0.01; u += 2) {
+        const cur = caveShape(u), a0 = Math.atan2(cur.v - prev.v, 2), len = Math.hypot(cur.v - prev.v, 2) + 0.8, um = (u + pu) / 2, vm = (cur.v + prev.v) / 2, wm = (cur.w + prev.w) / 2;
+        for (const sg of [-1, 1]) {
+          const off = wm + 2.6, [x, z] = toW(um - sg * off * Math.sin(a0), vm + sg * off * Math.cos(a0));
+          S.colBoxes.push({ x, z, hx: len / 2, hz: 2.6, c: Math.cos(phi + a0), s: Math.sin(phi + a0), br: Math.hypot(len / 2, 2.6) });
+        }
+        prev = cur; pu = u;
+      }
+      const e = caveShape(CAVE_LEN - 4), [ex, ez] = toW(CAVE_LEN + 3, e.v); S.colBoxes.push({ x: ex, z: ez, hx: 4.5, hz: 10, c, s, br: 11 });
+    }
+    // entrance dressing: carved jambs + lintel, boulders
+    {
+      const P = new Parts(); const sh0 = caveShape(0), jx = -0.5;
+      P.add('stone', boxG(1.0, 4.6, 1.3, 1.4), jx, 2.3, sh0.v - sh0.w - 0.55); P.add('stone', boxG(1.0, 4.6, 1.3, 1.4), jx, 2.3, sh0.v + sh0.w + 0.55);
+      P.add('stone', boxG(1.5, 0.9, sh0.w * 2 + 3.6, 1.4), jx, 4.95, sh0.v);
+      for (let i = 0; i < 9; i++) {
+        const lu = -2.5 - R() * 3.5, side = i % 2 ? 1 : -1, lv = sh0.v + side * (sh0.w + 2.2 + R() * 7), r = 0.8 + R() * 1.3;
+        const ico = new THREE.IcosahedronGeometry(r, 1); const p = ico.attributes.position; for (let k = 0; k < p.count; k++) { const f = 0.8 + 0.4 * vnoise(p.getX(k) * 2 + i, p.getZ(k) * 2, 51); p.setXYZ(k, p.getX(k) * f * 1.15, p.getY(k) * f * 0.8, p.getZ(k) * f); }
+        ico.computeVertexNormals(); const [wx, wz] = toW(lu, lv), gy = groundH(wx, wz) - h0; P.add('dark', ico, lu, gy + r * 0.2, lv, R(), R() * 3, 0);
+        S.colCircles.push({ x: wx, z: wz, r: r * 0.85 });
+      }
+      addMerged(g, P, 'stone', mats.stone); addMerged(g, P, 'dark', mats.boulder);
+    }
+    // stalactites / stalagmites
+    {
+      const geos = [];
+      const ceil = (sh, lat) => { const q = clamp((lat - sh.v) / sh.w, -0.98, 0.98); return sh.h * Math.pow(Math.sqrt(1 - q * q), 0.6); };
+      for (let i = 0; i < 90; i++) {
+        const u = 3 + R() * (CAVE_LEN - 5), sh = caveShape(u); if (sh.w < 0.5) continue;
+        const lat = sh.v + (R() * 2 - 1) * sh.w * 0.92, up = i % 3 === 0, len = 0.35 + R() * (sh.h > 5 ? 2.2 : 1.1), r = 0.1 + R() * 0.28;
+        const cone = new THREE.ConeGeometry(r, len, 6, 1); const m = new THREE.Matrix4();
+        if (up) { if (Math.abs((lat - sh.v) / sh.w) < 0.55) continue; m.makeTranslation(u, len / 2, lat); }
+        else { m.makeRotationX(Math.PI); m.setPosition(u, ceil(sh, lat) - len / 2 + 0.05, lat); }
+        cone.applyMatrix4(m); geos.push(cone);
+      }
+      const mm = new THREE.Mesh(mergeGeometries(geos.map((q) => (q.index ? q.toNonIndexed() : q))), new THREE.MeshStandardMaterial({ map: rockT.albedo, normalMap: rockT.normal, color: 0xd8d0c4, roughness: 0.9 })); mm.castShadow = false; g.add(mm);
+    }
+    // glowing crystals
+    const crystalMat = [0x38d8ff, 0x9a70ff].map((e) => new THREE.MeshStandardMaterial({ color: 0x244a5c, emissive: e, emissiveIntensity: 1.3, roughness: 0.25, metalness: 0.2, flatShading: true }));
+    const cry = [[], []];
+    for (let i = 0; i < 16; i++) {
+      const u = 6 + R() * (CAVE_LEN - 10), sh = caveShape(u); if (sh.w < 1) continue;
+      const side = R() < 0.5 ? -1 : 1, lat = sh.v + side * sh.w * (0.78 + R() * 0.15), n = 3 + (R() * 4 | 0), kind = i % 2;
+      for (let q = 0; q < n; q++) {
+        const h = 0.4 + R() * 1.1, geo = new THREE.OctahedronGeometry(0.16 + R() * 0.1, 0); geo.scale(1, h / 0.2, 1);
+        const m = new THREE.Matrix4().compose(new THREE.Vector3(u + (R() - 0.5) * 0.7, h * 0.35, lat + (R() - 0.5) * 0.7), new THREE.Quaternion().setFromEuler(new THREE.Euler((R() - 0.5) * 0.8, R() * 3, (R() - 0.5) * 0.8)), new THREE.Vector3(1, 1, 1));
+        geo.applyMatrix4(m); cry[kind].push(geo);
+      }
+    }
+    cry.forEach((a, i) => { if (a.length) g.add(new THREE.Mesh(mergeGeometries(a.map((q) => (q.index ? q.toNonIndexed() : q))), crystalMat[i])); });
+    // light sources inside
+    const vCh = caveShape(32).v;
+    const l1 = pool.add(0x58d0ff, 22, 1.5, g, 31, 3.2, vCh - 2); l1.intensity = 11;
+    const l2 = pool.add(0xa88aff, 16, 1.5, g, 16, 2.4, caveShape(16).v); l2.intensity = 8;
+    const l3 = pool.add(0xffa050, 14, 1.6, g, 2.5, 2.4, caveShape(2.5).v + 1.2); l3.intensity = 7;   // torch at the entrance
+    makeTorch(g, 2.5, 1.55, caveShape(2.5).v + 1.2, 1.2);
+    { const sb = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 1.5, 6), mats.woodDark); sb.position.set(2.5, 0.75, caveShape(2.5).v + 1.2); g.add(sb); S.colCircles.push({ x: toW(2.5, caveShape(2.5).v + 1.2)[0], z: toW(2.5, caveShape(2.5).v + 1.2)[1], r: 0.2 }); }
+    // altar + treasure
+    {
+      const u = 38, sh = caveShape(u), P = new Parts();
+      P.add('dark', boxG(2.6, 0.9, 2.6, 1.2), u, 0.45, sh.v); P.add('stone', boxG(1.7, 0.35, 1.7, 1.2), u, 1.08, sh.v);
+      addMerged(g, P, 'dark', mats.dark); addMerged(g, P, 'stone', mats.stone);
+      const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.42, 0), mats.gold); crystal.scale.set(0.8, 1.5, 0.8); crystal.position.set(u, 2.2, sh.v); g.add(crystal);
+      const chest = new THREE.Group(); chest.position.set(u - 2.8, 0, sh.v + 2.2); chest.rotation.y = 0.6; g.add(chest);
+      const cb = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.6, 0.8), mats.wood); cb.position.y = 0.3; const lid = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.4, 1.3, 10, 1, false, 0, Math.PI), mats.wood); lid.rotation.z = Math.PI / 2; lid.rotation.y = Math.PI / 2; lid.position.set(0, 0.6, 0); lid.rotation.set(0, 0, Math.PI / 2);
+      const band = new THREE.Mesh(new THREE.BoxGeometry(1.34, 0.12, 0.84), mats.gold); band.position.y = 0.55; chest.add(cb, lid, band);
+      const [wx, wz] = toW(u, sh.v); S.colCircles.push({ x: wx, z: wz, r: 1.5 }); const [cx2, cz2] = toW(u - 2.8, sh.v + 2.2); S.colCircles.push({ x: cx2, z: cz2, r: 0.8 });
+      const l4 = pool.add(0xffc060, 12, 1.5, g, u, 2.4, sh.v); l4.intensity = 4;
+      tickers.push((t) => { crystal.rotation.y = t * 0.9; crystal.position.y = 2.2 + Math.sin(t * 1.3) * 0.12; l4.intensity = 4 + 0.6 * Math.sin(t * 2.1); });
+    }
+    tickers.push((t) => { crystalMat[0].emissiveIntensity = 1.15 + 0.25 * Math.sin(t * 1.7); crystalMat[1].emissiveIntensity = 1.15 + 0.25 * Math.sin(t * 1.3 + 2); });
+    out.cave = { at: (u, off = 0) => { const sh = caveShape(u), [x, z] = toW(u, sh.v + off); return { x, z, y: h0 + 0.05 }; } };
+    // how deep inside the player is (0 outside .. 1 deep) — drives the lighting dim
+    out.caveAmount = (x, y, z) => {
+      const dx = x - cv.x, dz = z - cv.z, u = dx * c + dz * s, v = -dx * s + dz * c;
+      if (u < -2 || u > CAVE_LEN) return 0;
+      const sh = caveShape(clamp(u, 0, CAVE_LEN)); if (Math.abs(v - sh.v) > sh.w + 0.6 || y > h0 + sh.h + 0.5) return 0;
+      return sm(0.3, 7, u);
+    };
+    out.items.push({ id: 'cave', name: 'Hidden Cave', x: cv.x + c * 6, z: cv.z + s * 6, r: 14 });
+  }
+
+
+  out.mats = mats; out.glyphMat = glyphMat;
+  const ctxNight = { v: 0 };
+  out.update = (t, st) => { ctxNight.v = st.night; for (const f of tickers) if (f) f(t); };
+  return out;
+}
