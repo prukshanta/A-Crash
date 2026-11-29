@@ -68,6 +68,8 @@ export function makeWeapons(scene, camera, { audio, pool, player, toast, $ }) {
   const S = {
     have: Object.fromEntries(ORDER.map((k) => [k, false])), cur: null, mag: Object.fromEntries(ORDER.map((k) => [k, 0])), ammo: Object.fromEntries(Object.keys(AMMO).map((k) => [k, 0])),
     med: 0, bandage: 0, armor: 0, armorBag: 0, relics: 0, relicsTotal: 0, kills: 0, cap: 90, using: null,
+    // carried guns: three body slots (1 first weapon, 2 second weapon, 3 pocket sidearm) plus whatever is stowed in the backpack
+    slots: [null, null, null], stash: [],
   };
   const rng = mulberry32(777);
   // ---- viewmodel pass (own scene + camera so the gun never clips into walls)
@@ -128,7 +130,7 @@ export function makeWeapons(scene, camera, { audio, pool, player, toast, $ }) {
   }
 
   // ---- ray / segment test against the terrain and every living target
-  const sph = [];
+  const sph = [], AIM_PAD = 0.05;
   function trace(ox, oy, oz, dx, dy, dz, len, t0 = 1.0) {
     let tMax = len, ground = false;
     for (let t = t0; t < len; t += t < 60 ? 1 : 3) {
@@ -139,11 +141,19 @@ export function makeWeapons(scene, camera, { audio, pool, player, toast, $ }) {
     for (const e of api.targets()) {
       if (e.dead || e.hp <= 0) continue;
       const ex0 = e.x - ox, ez0 = e.z - oz; if (ex0 * ex0 + ez0 * ez0 > (tMax + 14) * (tMax + 14)) continue;
+      if (e.bound) {        // cheap pre-test: does the ray pass near the creature at all?
+        const by = e.y + e.bound.y - oy, bc = ex0 * dx + by * dy + ez0 * dz, R = e.bound.r + AIM_PAD + 0.4;
+        if (bc < -R || bc > bt + R || ex0 * ex0 + by * by + ez0 * ez0 - bc * bc > R * R) continue;
+      }
       sph.length = 0; e.hitSpheres(sph);
       for (const s of sph) {
-        const ex = s[0] - ox, ey = s[1] - oy, ez = s[2] - oz, tc = ex * dx + ey * dy + ez * dz; if (tc < 0 || tc > bt + s[3]) continue;
-        const dd = ex * ex + ey * ey + ez * ez - tc * tc, r2 = s[3] * s[3]; if (dd > r2) continue;
-        const th = tc - Math.sqrt(r2 - dd); if (th > 0 && th < bt) { bt = th; best = { e, head: !!s[4] }; }
+        const ex = s[0] - ox, ey = s[1] - oy, ez = s[2] - oz, tc = ex * dx + ey * dy + ez * dz;
+        const rr = s[3] + AIM_PAD + Math.min(0.3, Math.max(0, tc) * 0.0012);        // a little forgiveness, a bit more at long range
+        if (tc < -rr || tc > bt + rr) continue;
+        const dd = ex * ex + ey * ey + ez * ez - tc * tc, r2 = rr * rr; if (dd > r2) continue;
+        const half = Math.sqrt(r2 - dd); if (tc + half < 0.01) continue;
+        const th = Math.max(0.01, tc - half);          // muzzle inside the volume (point-blank): hit at once instead of passing through
+        if (th < bt) { bt = th; best = { e, head: !!s[4] }; }
       }
     }
     return { t: bt, e: best && best.e, head: best && best.head, ground: !best && ground };
@@ -158,7 +168,7 @@ export function makeWeapons(scene, camera, { audio, pool, player, toast, $ }) {
     const was = e.hp > 0; e.damage(dmg, ox, oz, head);
     if (e.push && kb) e.push(dxn * kb, dzn * kb);
     burst(ix, iy, iz, 8, 0.5, 0.04, 0.04, 2.6, 0.5, 8, dxn, 0.4, dzn, false, 0.12);
-    hitT = 0.18; if (was && e.hp <= 0) { S.kills++; killT = 0.5; if (api.onKill) api.onKill(e); }
+    hitT = 0.18; if (was && e.hp <= 0) { S.kills++; killT = 0.5; dirty = true; if (api.onKill) api.onKill(e); }
   }
 
   // ---- flying bullets (sniper) and grenades
@@ -233,23 +243,36 @@ export function makeWeapons(scene, camera, { audio, pool, player, toast, $ }) {
 
   // ---- bag weight
   const weight = () => { let w = S.med * ITEM_WT.med + S.bandage * ITEM_WT.bandage + S.armorBag * ITEM_WT.armor + S.relics * ITEM_WT.relic; for (const k of ORDER) if (S.have[k]) w += WEAPONS[k].wt; for (const a in AMMO) w += S.ammo[a] * AMMO[a].w; return w; };
+  // ---- carried guns: slot 1 / 2 hold a long gun each, slot 3 (the pocket) always a pistol or revolver; the rest rides in the backpack
+  const MED_T = 5.5, BAND_T = 3.0, SLOT_NAMES = ['First weapon', 'Second weapon', 'Sidearm (pocket)'], FIRE_MODE = { pistol: 'SEMI', rifle: 'AUTO', smg: 'AUTO', shotgun: 'PUMP', sniper: 'BOLT', revolver: 'SINGLE', launcher: 'SINGLE' };
+  const shortName = (k) => WEAPONS[k].name.replace(' Rifle', '').replace('Pump ', '').replace('Magnum ', '').replace('Grenade ', 'Gren. ');
+  const isSide = (k) => !!WEAPONS[k] && WEAPONS[k].cls === 'Sidearm', slotOf = (k) => S.slots.indexOf(k);
   // ---- API
   const api = {
     S, targets: () => [], onKill: null, vm, models, WEAPONS, AMMO, AMMO_BY_PICKUP, ORDER, autoEquip: true, god: false, shake: 0,
-    has: () => ORDER.some((k) => S.have[k]),
+    has: () => S.slots.some(Boolean),
     weight, capacity: () => S.cap,
+    isSide, slotOf, SLOT_NAMES, FIRE_MODE,
     canTake(kind) {
       let w = ITEM_WT[kind] || 0; if (WEAPONS[kind]) w = S.have[kind] ? 0 : WEAPONS[kind].wt; if (AMMO_BY_PICKUP[kind]) { const t = AMMO_BY_PICKUP[kind]; if (S.ammo[t] >= AMMO[t].cap) return false; w = AMMO[t].pick * AMMO[t].w; }
       return weight() + w <= S.cap + 1e-6;
     },
+    /** where a gun goes when it is picked up: a free body slot of its kind, otherwise the backpack */
     give(kind, quiet) {
       if (WEAPONS[kind]) {
-        const w = WEAPONS[kind], first = !api.has(), had = S.have[kind]; S.have[kind] = true;
+        const w = WEAPONS[kind], had = S.have[kind], first = !api.has();
         S.ammo[w.ammo] = Math.min(AMMO[w.ammo].cap, S.ammo[w.ammo] + (had ? Math.ceil(w.mag * 0.6) : w.mag * (w.ammo === 'gren' ? 1 : 2)));
-        if (!had && S.mag[kind] === 0 && S.ammo[w.ammo] > 0) { const n = Math.min(w.mag, S.ammo[w.ammo]); S.mag[kind] = n; S.ammo[w.ammo] -= n; }
-        if (api.autoEquip && (first || !S.cur)) api.equip(kind, true);
+        let where = '';
+        if (!had) {
+          S.have[kind] = true;
+          const want = isSide(kind) ? [2] : [0, 1], free = want.find((i) => !S.slots[i]);
+          if (free != null) { S.slots[free] = kind; where = `slot ${free + 1}`; } else { S.stash.push(kind); where = 'the backpack'; }
+          if (S.mag[kind] === 0 && S.ammo[w.ammo] > 0) { const n = Math.min(w.mag, S.ammo[w.ammo]); S.mag[kind] = n; S.ammo[w.ammo] -= n; }
+        }
+        if (api.autoEquip && (first || !S.cur) && slotOf(kind) >= 0) api.equip(kind, true);
         if (!quiet && had) toast(`${w.name}: spare ammunition +${Math.ceil(w.mag * 0.6)}`);
-        else if (!quiet) toast(api.autoEquip ? `${w.name} acquired — click to fire, B to reload` : `${w.name} added to your bag — press ${ORDER.indexOf(kind) + 1} to draw it, Tab for the bag`);
+        else if (!quiet && where === 'the backpack') toast(`${w.name} stowed in the backpack: both ${isSide(kind) ? 'sidearm' : 'gun'} slots are taken. Open the bag (Tab) to swap.`, 4200, true);
+        else if (!quiet) toast(`${w.name} in slot ${slotOf(kind) + 1}: press ${slotOf(kind) + 1} to draw it`, 3000, true);
       } else if (AMMO_BY_PICKUP[kind]) { const t = AMMO_BY_PICKUP[kind]; S.ammo[t] = Math.min(AMMO[t].cap, S.ammo[t] + AMMO[t].pick); }
       else if (kind === 'med') S.med++;
       else if (kind === 'bandage') S.bandage++;
@@ -257,43 +280,69 @@ export function makeWeapons(scene, camera, { audio, pool, player, toast, $ }) {
       else if (kind === 'relic') S.relics++;
       dirty = true; return true;
     },
-    /** open-world loadout: every gun, full mags, supplies */
+    /** open-world loadout: guns in the slots, the rest in the backpack, full mags, supplies */
     giveAll() {
+      S.slots = [null, null, null]; S.stash = [];
+      const put = ['rifle', 'shotgun', 'pistol'];
       for (const k of ORDER) { S.have[k] = true; S.mag[k] = WEAPONS[k].mag; }
+      put.forEach((k, i) => { S.slots[i] = k; });
+      for (const k of ORDER) if (!put.includes(k)) S.stash.push(k);
       for (const a in AMMO) S.ammo[a] = Math.round(AMMO[a].cap * 0.8); S.med = 5; S.bandage = 6; S.armor = 100; S.armorBag = 1; S.cap = 9999; dirty = true;
       if (!S.cur) api.equip('rifle', true);
     },
     equip(kind, instant) {
-      if (!S.have[kind] || S.cur === kind) return; api.cancelUse();
+      if (!S.have[kind] || S.cur === kind) return;
+      if (slotOf(kind) < 0) { toast(`${WEAPONS[kind].name} is in the backpack: swap it into a slot in the bag (Tab)`, 3200, true); return; }
+      api.cancelUse();
       S.cur = kind; switchT = instant ? 0.15 : 0.4; reloadT = 0; cycT = 0; aimWant = false; for (const k in models) models[k].visible = k === kind; dirty = true;
     },
     holster() { api.cancelUse(); S.cur = null; reloadT = 0; for (const k in models) models[k].visible = false; dirty = true; },
-    cycle(dir) { const own = ORDER.filter((k) => S.have[k]); if (!own.length) return; const i = own.indexOf(S.cur); api.equip(own[(i + dir + own.length + (i < 0 ? (dir > 0 ? 0 : 1) : 0)) % own.length]); },
+    cycle(dir) { const own = S.slots.filter(Boolean); if (!own.length) return; const i = own.indexOf(S.cur); api.equip(own[(i + dir + own.length + (i < 0 ? (dir > 0 ? 0 : 1) : 0)) % own.length]); },
+    /** bag screen: put a gun into a body slot (from the backpack or from another slot; whatever was there swaps places). Returns false when the gun does not fit that slot. */
+    setSlot(kind, i) {
+      if (!S.have[kind] || i < 0 || i > 2) return false;
+      if ((i === 2) !== isSide(kind)) { toast(i === 2 ? 'Only a pistol or a revolver fits in your pocket' : 'A sidearm goes in the pocket slot (3)', 2600, true); return false; }
+      const from = slotOf(kind), other = S.slots[i]; if (from === i) return true;
+      const held = S.cur;
+      if (from >= 0) S.slots[from] = other; else { const si = S.stash.indexOf(kind); if (si >= 0) S.stash.splice(si, 1); if (other) S.stash.push(other); }
+      S.slots[i] = kind;
+      if (held && slotOf(held) < 0) { api.holster(); api.equip(kind, true); }         // the gun in your hands went to the backpack: take the new one
+      else api.cancelUse();
+      dirty = true; return true;
+    },
+    /** move a gun from a body slot into the backpack (the pocket sidearm cannot be stowed: it is always there) */
+    stow(kind) {
+      const i = slotOf(kind); if (i < 0) return false;
+      if (i === 2) { toast('Your sidearm stays in your pocket. Swap it with another one instead.', 2800, true); return false; }
+      if (S.cur === kind) api.holster(); S.slots[i] = null; S.stash.push(kind); dirty = true; return true;
+    },
     reload() {
       const k = S.cur, w = k && WEAPONS[k]; if (!w || reloadT > 0 || S.mag[k] >= w.mag || S.ammo[w.ammo] <= 0 || S.using) return;
       reloadT = reloadMax = w.reload; aimWant = false; ejected = false;
       if (w.shell) audio.shellIn(); else if (k === 'revolver') audio.cylinder(); else audio.magOut();
     },
-    /** channelled use of a supply: medkit, bandage, or putting on spare body armour */
+    /** channelled use of a supply (M medkit, B bandage, spare vest). Healing only happens if you stand still until the bar is full: moving, being hit, drawing a gun ... cancels it and the item is NOT used up. */
     useItem(kind, game) {
       if (S.using || game.dead) return false;
-      const open = api.god, hp = game.health;
-      if (kind === 'armor') { if (S.armorBag <= 0) { toast('No spare body armour in the bag'); return false; } if (S.armor >= 99) { toast('You are already wearing a full vest'); return false; } S.using = { kind, t: 0, dur: open ? 0.6 : 2.2, label: 'Putting on body armour' }; audio.armorOn(); }
-      else if (kind === 'med') { if (S.med <= 0) { toast('No medkits'); return false; } if (hp.hp >= hp.max - 0.5 && !open) { toast('Health is already full'); return false; } S.using = { kind, t: 0, dur: open ? 0.6 : 3.4, label: 'Using medkit' }; audio.inject(); }
-      else if (kind === 'bandage') { if (S.bandage <= 0) { toast('No bandages'); return false; } if (hp.hp >= hp.max - 0.5 && !open) { toast('Health is already full'); return false; } S.using = { kind, t: 0, dur: open ? 0.5 : 1.7, label: 'Bandaging' }; audio.bandage(); }
+      if (game.player && (game.player.seated || (game.heli && game.heli.seated))) { toast('You cannot heal while driving', 2200, true); return false; }
+      const hp = game.health;
+      if (api.moving || (game.player && game.player.moveInput && game.player.moveInput())) { toast('Stand still to heal: moving cancels it', 2200, true); return false; }
+      if (kind === 'armor') { if (S.armorBag <= 0) { toast('No spare body armour in the bag', 2200, true); return false; } if (S.armor >= 99) { toast('You are already wearing a full vest', 2200, true); return false; } S.using = { kind, t: 0, dur: 2.4, label: 'Putting on body armour' }; audio.armorOn(); }
+      else if (kind === 'med') { if (S.med <= 0) { toast('No medkits', 2200, true); return false; } if (hp.hp >= hp.max - 0.5) { toast('Health is already full', 2200, true); return false; } S.using = { kind, t: 0, dur: MED_T, label: 'Using medkit' }; audio.inject(); }
+      else if (kind === 'bandage') { if (S.bandage <= 0) { toast('No bandages', 2200, true); return false; } if (hp.hp >= hp.max - 0.5) { toast('Health is already full', 2200, true); return false; } S.using = { kind, t: 0, dur: BAND_T, label: 'Applying bandage' }; audio.bandage(); }
       else return false;
-      reloadT = 0; trig = false; dirty = true; return true;
+      reloadT = 0; trig = false; aimWant = false; dirty = true; return true;
     },
-    cancelUse() { if (S.using) { S.using = null; dirty = true; } },
-    /** Z: the sensible heal: bandage for scratches, medkit for real wounds */
-    quickHeal(game) {
-      const hp = game.health; if (!hp || game.dead) return;
-      const miss = hp.max - hp.hp;
-      if (S.med > 0 && (miss >= 45 || S.bandage <= 0)) api.useItem('med', game); else if (S.bandage > 0) api.useItem('bandage', game); else if (S.med > 0) api.useItem('med', game); else toast('No medkits or bandages');
-    },
+    cancelUse(why) { if (S.using) { const u = S.using; S.using = null; dirty = true; if (why) toast(why.replace('{x}', u.label), 3000, true); } },
     /** take something out of the bag so it can be dropped on the ground; returns the pickup kind or null */
     take(kind) {
-      if (WEAPONS[kind]) { if (!S.have[kind]) return null; const w = WEAPONS[kind]; S.ammo[w.ammo] += S.mag[kind]; S.mag[kind] = 0; S.have[kind] = false; if (S.cur === kind) { S.cur = null; for (const k in models) models[k].visible = false; } dirty = true; return kind; }
+      if (WEAPONS[kind]) {
+        if (!S.have[kind]) return null; const w = WEAPONS[kind], i = slotOf(kind);
+        if (i === 2) { toast('Your sidearm stays in your pocket. Swap it for another one to change it.', 2800, true); return null; }
+        S.ammo[w.ammo] += S.mag[kind]; S.mag[kind] = 0; S.have[kind] = false;
+        if (i >= 0) S.slots[i] = null; else { const si = S.stash.indexOf(kind); if (si >= 0) S.stash.splice(si, 1); }
+        if (S.cur === kind) { S.cur = null; for (const k in models) models[k].visible = false; } dirty = true; return kind;
+      }
       if (AMMO[kind]) { const a = AMMO[kind], n = Math.min(a.pick, S.ammo[kind]); if (n <= 0) return null; S.ammo[kind] -= n; dirty = true; return a.pk; }
       if (kind === 'med' && S.med > 0) { S.med--; dirty = true; return 'med'; }
       if (kind === 'bandage' && S.bandage > 0) { S.bandage--; dirty = true; return 'bandage'; }
@@ -303,15 +352,31 @@ export function makeWeapons(scene, camera, { audio, pool, player, toast, $ }) {
     },
     /** absorb part of incoming damage with body armour; returns the damage that goes through */
     absorb(dmg) { if (S.armor <= 0) return dmg; const take = Math.min(S.armor, dmg * 0.65); S.armor -= take; dirty = true; return dmg - take; },
+    /** everything the save file needs about the player's gear */
+    snapshot() { return { have: { ...S.have }, mag: { ...S.mag }, ammo: { ...S.ammo }, med: S.med, bandage: S.bandage, armor: S.armor, armorBag: S.armorBag, relics: S.relics, kills: S.kills, cap: S.cap, slots: S.slots.slice(), stash: S.stash.slice(), cur: S.cur }; },
+    restore(o) {
+      if (!o) return;
+      for (const k of ORDER) { S.have[k] = !!(o.have && o.have[k]); S.mag[k] = Math.max(0, Math.min(WEAPONS[k].mag, (o.mag && o.mag[k]) | 0)); }
+      for (const a in AMMO) S.ammo[a] = Math.max(0, Math.min(AMMO[a].cap, (o.ammo && o.ammo[a]) | 0));
+      S.med = Math.max(0, o.med | 0); S.bandage = Math.max(0, o.bandage | 0); S.armor = Math.max(0, Math.min(100, +o.armor || 0)); S.armorBag = Math.max(0, o.armorBag | 0); S.relics = Math.max(0, o.relics | 0); S.kills = Math.max(0, o.kills | 0); if (o.cap) S.cap = o.cap;
+      S.slots = [0, 1, 2].map((i) => { const k = o.slots && o.slots[i]; return k && S.have[k] && ((i === 2) === isSide(k)) ? k : null; });
+      S.stash = (o.stash || []).filter((k) => S.have[k] && !S.slots.includes(k));
+      for (const k of ORDER) if (S.have[k] && !S.slots.includes(k) && !S.stash.includes(k)) S.stash.push(k);
+      S.using = null; S.cur = null; for (const k in models) models[k].visible = false;
+      if (o.cur && S.slots.includes(o.cur)) api.equip(o.cur, true);
+      dirty = true;
+    },
     reset() { firing = false; },
     onDeath() { api.cancelUse(); },
     setTrigger(v) { trig = v; },
     setAim(v) { aimWant = v; },
     key(code, game) {
-      const i = ['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7'].indexOf(code);
-      if (i >= 0) { const k = ORDER[i]; if (S.cur === k) api.holster(); else if (S.have[k]) api.equip(k); else toast(`No ${WEAPONS[k].name}`); }
+      const i = ['Digit1', 'Digit2', 'Digit3'].indexOf(code);
+      if (i >= 0) { const k = S.slots[i]; if (!k) toast(i === 2 ? 'No sidearm in your pocket' : `Nothing in slot ${i + 1}: open the bag (Tab) to arrange your guns`, 2400, true); else if (S.cur === k) api.holster(); else api.equip(k); }
       else if (code === 'Digit0') api.holster();
-      else if (code === 'KeyB') api.reload(); else if (code === 'KeyZ') api.quickHeal(game);
+      else if (code === 'KeyR') api.reload();
+      else if (code === 'KeyM') api.useItem('med', game);
+      else if (code === 'KeyB') api.useItem('bandage', game);
     },
     fire() {
       const kind = S.cur, w = WEAPONS[kind]; if (!w || fireT > 0 || switchT > 0 || S.using) return;
@@ -348,14 +413,16 @@ export function makeWeapons(scene, camera, { audio, pool, player, toast, $ }) {
       }
       if (!w.shell && !w.bolt && kind !== 'revolver') ejectCasing(kind, false);
     },
-    moveSpeed: 0, active: false,
+    moveSpeed: 0, active: false, moving: false, icon: null,
     update(dt, t, st) {
-      const { active, speed, game } = st; api.moveSpeed = speed; api.active = active; gameRef = game;
+      const { active, speed, game } = st; api.moveSpeed = speed; api.active = active; api.moving = !!st.moving; gameRef = game;
       fireT = Math.max(0, fireT - dt); switchT = Math.max(0, switchT - dt); hitT = Math.max(0, hitT - dt); cycT = Math.max(0, cycT - dt);
       const kind0 = S.cur, w0 = kind0 && WEAPONS[kind0];
       // ---- channelled item use
       if (S.using) {
-        const u = S.using; if (!active || game.dead) { S.using = null; dirty = true; } else {
+        const u = S.using; if (!active || game.dead) { S.using = null; dirty = true; }
+        else if (st.moving) { S.using = null; dirty = true; toast(`${u.label} interrupted: you moved. Use it again to start over.`, 3200, true); audio.cancel && audio.cancel(); }
+        else {
           u.t += dt; if (u.t >= u.dur) {
             if (u.kind === 'med') { game.heal(70); toast('Medkit used  +70 health'); S.med--; } else if (u.kind === 'bandage') { game.heal(25); toast('Bandage used  +25 health'); S.bandage--; } else if (u.kind === 'armor') { S.armorBag--; S.armor = 100; toast('Body armour on'); }
             S.using = null; dirty = true;
@@ -442,14 +509,20 @@ export function makeWeapons(scene, camera, { audio, pool, player, toast, $ }) {
       const ub = $('useBar'); if (S.using) { ub.classList.add('on'); $('useFill').style.width = (S.using.t / S.using.dur * 100).toFixed(0) + '%'; $('useTxt').textContent = S.using.label; } else ub.classList.remove('on');
       if (dirty) {
         dirty = false;
-        const el = $('wpn'), k = S.cur; el.classList.toggle('hidden', !k);
-        if (k) { const w = WEAPONS[k]; $('wName').textContent = w.name; $('wAmmo').innerHTML = `${S.mag[k]}<small>/ ${S.ammo[w.ammo]} · ${AMMO[w.ammo].name}</small>`; }
-        const parts = []; if (S.med) parts.push(`✚ Medkit <b>${S.med}</b>`); if (S.bandage) parts.push(`Bandage <b>${S.bandage}</b>`); if (S.armorBag) parts.push(`Vest <b>${S.armorBag}</b>`); if (S.relicsTotal) parts.push(`Relics <b>${S.relics}/${S.relicsTotal}</b>`);
+        const k = S.cur, wc = $('wpn'); wc.classList.toggle('hidden', !k);
+        if (k) { const w = WEAPONS[k]; $('wName').textContent = w.name; $('wMode').textContent = FIRE_MODE[k] || ''; $('wAmmo').innerHTML = `${S.mag[k]}<small>${S.ammo[w.ammo]}</small>`; $('wAmmo').classList.toggle('low', S.mag[k] <= Math.max(1, Math.floor(w.mag * 0.2))); }
+        $('slots').innerHTML = [0, 1, 2].map((i) => {
+          const q = S.slots[i], ic = q && api.icon ? api.icon(q) : '';
+          return `<i class="${q ? 'have' : ''}${q && S.cur === q ? ' cur' : ''}"><b>${i + 1}</b>${ic ? `<img alt="" src="${ic}">` : ''}<span>${q ? shortName(q) : i === 2 ? 'Sidearm' : 'Empty'}</span></i>`;
+        }).join('');
+        $('nM').textContent = S.med; $('nB').textContent = S.bandage; $('supM').classList.toggle('none', S.med <= 0); $('supB').classList.toggle('none', S.bandage <= 0);
+        const parts = []; if (S.armorBag) parts.push(`Vest <b>${S.armorBag}</b>`); if (S.relicsTotal) parts.push(`Relics <b>${S.relics}/${S.relicsTotal}</b>`);
         $('inv').innerHTML = parts.map((p) => `<span>${p}</span>`).join('');
-        $('armor').classList.toggle('show', S.armor > 0); $('armorBar').style.width = S.armor + '%';
-        const sl = $('slots'); sl.classList.toggle('hidden', !api.has()); sl.innerHTML = ORDER.map((q, i) => `<i class="${S.have[q] ? 'have' : ''} ${S.cur === q ? 'cur' : ''}"><b>${i + 1}</b><span>${WEAPONS[q].name.replace(' Rifle', '').replace('Pump ', '').replace('Magnum ', '').replace('Grenade ', 'Gren. ')}</span></i>`).join('');
+        $('armor').classList.toggle('show', S.armor > 0); $('armorBar').style.width = S.armor + '%'; $('armorNum').textContent = Math.ceil(S.armor);
+        $('kN').textContent = S.kills;
       }
-      $('wpn').classList.toggle('up', !!st.vehicleHud);
+      $('supM').classList.toggle('use', !!S.using && S.using.kind === 'med'); $('supB').classList.toggle('use', !!S.using && S.using.kind === 'bandage');
+      $('hb').classList.toggle('veh', !!st.vehicleHud);
     },
     /** draw the viewmodel on top of the world (own depth range) */
     render(renderer) {

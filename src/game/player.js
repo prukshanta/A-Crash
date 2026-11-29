@@ -17,7 +17,7 @@ export class Player {
     this.mode = 'walk';                             // walk | swim | fly
     this.canFly = true;                             // story mode turns flying off
     this.zoomFov = 0; this.zoomK = 0;               // scoped weapons: target field of view (0 = none) and its blend
-    this.grounded = false; this.crouch = 0; this.eye = EYE;
+    this.grounded = false; this.crouch = 0; this.slopeMul = 1; this.slopeDeg = 0; this.eye = EYE;
     this.sens = 1; this.baseFov = 72; this.fov = 72; this.sprintAmt = 0;
     this.bobT = 0; this.bobAmp = 0; this.stepDist = 0; this.roll = 0;
     this.active = false; this.locked = false; this.dragMode = false; this.noLock = false; this.dragging = false; this.ptr = { x: 0, y: 0, in: false }; this._jz = null; this._jzm = 0;
@@ -122,6 +122,11 @@ export class Player {
       const p = this.canvas.requestPointerLock();
       if (p && p.catch) p.catch(fail);
     } catch (e) { fail(e); }
+  }
+  /** true while the player is asking to walk, jump or swim: channelled actions (healing) stop when this turns on */
+  moveInput() {
+    const K = this.keys, T = this.touch, arrows = !(this.dragMode && !this.locked);
+    return K.has('KeyW') || K.has('KeyA') || K.has('KeyS') || K.has('KeyD') || K.has('Space') || (arrows && (K.has('ArrowUp') || K.has('ArrowDown') || K.has('ArrowLeft') || K.has('ArrowRight'))) || Math.hypot(T.mx, T.mz) > 0.15 || !!T.jump;
   }
   /** No mouse capture (sandboxed preview): the cursor works like a joystick. Rest it inside the ring to look straight,
    *  move it outward to turn, further out to turn faster. Hold the button and drag for fine aiming. */
@@ -239,8 +244,19 @@ export class Player {
         const target = crouching ? 1 : 0;
         this.crouch += (target - this.crouch) * (1 - Math.exp(-dt * 10));
         this.eye = lerp(EYE, EYE_CROUCH, this.crouch);
-        const sp = (crouching ? 1.9 : wantRun ? 6.6 : 3.7) * wade;
-        const tx = (fx * fw + rx * st) * sp, tz = (fz * fw + rz * st) * sp;
+        // slope effort (the same idea as the vehicles' climb physics): uphill is slower the steeper it gets, downhill a little faster,
+        // and ground steeper than ~55 degrees cannot be stood on - you slide back down it
+        const dx0 = fx * fw + rx * st, dz0 = fz * fw + rz * st, dl0 = Math.hypot(dx0, dz0);
+        let slopeT = 1;
+        if (this.grounded && this.structures.floorHeight(pos.x, pos.z, pos.y - this.eye) < groundH(pos.x, pos.z) + 0.05) {
+          const e = 0.7, gx = (groundH(pos.x + e, pos.z) - groundH(pos.x - e, pos.z)) / (2 * e), gz = (groundH(pos.x, pos.z + e) - groundH(pos.x, pos.z - e)) / (2 * e), gm = Math.hypot(gx, gz);
+          this.slopeDeg = Math.atan(gm) * 57.2958;
+          if (dl0 > 0.05) { const sAlong = (gx * dx0 + gz * dz0) / dl0; slopeT = sAlong > 0 ? clamp(1 - 0.62 * sAlong, 0.22, 1) : 1 + 0.3 * clamp(-sAlong, 0, 0.7); }
+          if (gm > 1.45) { const k = clamp((gm - 1.45) / 0.5, 0, 1) * 7 * dt; this.vel.x -= gx / gm * k; this.vel.z -= gz / gm * k; }
+        } else this.slopeDeg = 0;
+        this.slopeMul += (slopeT - this.slopeMul) * (1 - Math.exp(-dt * 6));
+        const sp = (crouching ? 1.9 : wantRun ? 6.6 : 3.7) * wade * this.slopeMul;
+        const tx = dx0 * sp, tz = dz0 * sp;
         const a = (1 - Math.exp(-dt * (this.grounded ? 11 : 1.6))) * (this.stun > 0 ? 0.18 : 1);
         this.vel.x += (tx - this.vel.x) * a; this.vel.z += (tz - this.vel.z) * a;
         if (this.grounded && (wantJump) && !crouching) { this.vel.y = 5.4 * (this.depth > 0.4 ? 0.8 : 1); this.grounded = false; }

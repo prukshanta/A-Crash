@@ -62,7 +62,7 @@ export default {
   // ---- 4. YOUR OWN 3D MODEL (optional) ------------------------------------------------------------------------
   // Put a .glb in  public/models/  and type its file name here. If the file is missing or broken the built-in brachiosaurus above is used.
   // Every option (facing, size, animation names ...) is explained in  src/game/creatures/README.md ; preview a file at  /lab
-    model: {
+  model: {
     file: 'brachiosaurus.glb',
     fit: 'height',
     anim: { attack: 'Roar', alert: 'Roar' },

@@ -3,45 +3,63 @@
 export default `<canvas id="view" tabindex="0"></canvas>
 
 <div id="intro">
-  <div class="card">
-    <h1>VERDANT ISLE</h1>
-    <div class="sub">An open world to explore &middot; story mode: restore the light</div>
-    <div id="modes">
-      <button class="mode on" data-mode="story"><b>Story Mode</b><small>Crash-land on the island and find a way home.</small>
-        <ul><li>You can be hurt and killed</li><li>Pick up guns, medkits and armour, then use them from your bag</li><li>No flying, no time or weather control</li><li>Settings: volume, sensitivity, render distance and display</li></ul></button>
-      <button class="mode" data-mode="open"><b>Open World</b><small>Roam the island and the lost world with no goals.</small>
-        <ul><li>You cannot die</li><li>Every weapon, ready from the start</li><li>Fly (G), set the time of day and weather, teleport</li><li>Photo mode, horror events on or off</li></ul></button>
+  <canvas id="titleCv"></canvas><div class="shade"></div><div id="titleFade"></div>
+  <div class="tmain">
+    <header class="ttl"><small>A procedural world &middot; a story of survival</small><h1>VERDANT<em>ISLE</em></h1></header>
+    <div id="tmenuWrap">
+      <nav id="tmenu">
+        <button data-go="open"><b>Open World</b><small>Roam freely. You cannot die.</small></button>
+        <button data-go="story"><b>Story Mode</b><small>Survive the crash and find a way home.</small></button>
+        <button data-go="settings"><b>Settings</b></button>
+        <button data-go="controls"><b>Controls</b></button>
+      </nav>
+      <section id="tsub" class="hidden">
+        <div id="pMode" class="hidden"><h2 id="pmT"></h2><p id="pmD"></p>
+          <button class="opt" id="bCont"><b>Continue</b><small id="bContS"></small></button>
+          <button class="opt" id="bNew"><b>New game</b><small id="bNewS"></small></button>
+          <button class="back">Back</button></div>
+        <div id="pSettings" class="hidden"><h2>Settings</h2><div id="tsRows"></div><button class="back">Back</button></div>
+        <div id="pControls" class="hidden"><h2>Controls</h2>
+          <div class="ctl pc-only">
+            <h4>Move</h4><div><kbd>W A S D</kbd> walk</div><div><kbd>Shift</kbd> sprint</div><div><kbd>Space</kbd> jump / swim up</div><div><kbd>C</kbd> crouch / dive</div><div><kbd>Mouse</kbd> look</div><div><kbd>F</kbd> flashlight</div>
+            <h4>Weapons</h4><div><kbd>Click</kbd> fire</div><div><kbd>Right-click</kbd> aim</div><div><kbd>1</kbd> first weapon</div><div><kbd>2</kbd> second weapon</div><div><kbd>3</kbd> pistol / revolver</div><div><kbd>R</kbd> reload</div><div><kbd>Wheel</kbd> next weapon</div><div><kbd>Tab</kbd> bag: arrange guns</div>
+            <h4>Healing</h4><div><kbd>M</kbd> use a medkit</div><div><kbd>B</kbd> use a bandage</div><div style="grid-column:1/3">Stand still while it works. Moving, shooting or being hit stops it, and you have to start again.</div>
+            <h4>World</h4><div><kbd>N</kbd> map</div><div><kbd>J</kbd> journal (story)</div><div><kbd>Y</kbd> switch goal (story)</div><div><kbd>P</kbd> photo</div><div><kbd>H</kbd> hide HUD</div><div><kbd>Esc</kbd> pause menu</div>
+            <h4>Vehicles</h4><div><kbd>E</kbd> drive / board / leave</div><div><kbd>V</kbd> camera view</div><div><kbd>Space</kbd> handbrake</div><div><kbd>Shift</kbd> boost</div><div><kbd>R</kbd> upright</div><div><kbd>Q</kbd> <kbd>X</kbd> wheelie / stoppie</div>
+            <h4>Open World only</h4><div><kbd>G</kbd> fly</div><div><kbd>T</kbd> freeze time</div><div><kbd>[</kbd> <kbd>]</kbd> change time</div><div><kbd>K</kbd> rain</div>
+          </div>
+          <div class="ctl touch-only"><h4>Touch</h4><div style="grid-column:1/3">Left stick to walk, drag the right side to look. FIRE shoots, tap a weapon card to switch, tap the cross or the bandage to heal (stand still). BAG opens the inventory, tap the minimap to switch goal.</div></div>
+          <button class="back">Back</button></div>
+      </section>
     </div>
-    <button id="go">Begin</button>
-    <div class="bar"><i id="bar"></i></div>
-    <p class="st" id="status"></p>
-    <div class="keys" id="keysPC">
-      <div><b>W A S D</b> move</div><div><b>Shift</b> sprint</div><div><b>Space</b> jump / swim up</div><div><b>C</b> crouch / dive</div>
-      <div><b>Mouse</b> look</div><div><b>F</b> flashlight</div><div class="open-only"><b>T</b> pause time</div><div class="open-only"><b>[ ]</b> change time</div>
-      <div><b>Click</b> fire &middot; <b>right-click</b> aim</div><div><b>1-7</b> choose weapon</div><div><b>B</b> reload</div><div><b>Z</b> heal (bandage / medkit)</div><div><b>Tab</b> bag / inventory</div><div class="open-only"><b>R</b> toggle rain</div><div><b>M</b> map</div><div class="open-only"><b>G</b> fly mode (Open World)</div><div><b>P</b> photo</div>
-      <div><b>E</b> drive jeep / bike / truck</div><div><b>E</b> board / leave the helicopter</div><div><b>Space / C</b> helicopter up / down</div><div><b>Space</b> handbrake</div><div><b>Shift</b> boost</div><div><b>V</b> camera view</div>
-      <div><b>Q / E</b> in air: flip</div><div><b>A / D</b> in air: roll</div><div><b>← →</b> in air: spin</div><div><b>J</b> story journal</div><div><b>R</b> upright (driving)</div><div><b>Q</b> bike: wheelie</div><div><b>X</b> bike: stoppie</div><div><b>Truck</b> climbs any slope</div><div><b>F</b> headlights (driving)</div>
-    </div>
+    <div id="tload" class="hidden"><div class="lt" id="tLoadT"></div><div class="bar"><i id="bar"></i></div><p class="st" id="status"></p><button id="go" class="hidden">Enter the island</button></div>
   </div>
+  <div class="tfoot">Use headphones &middot; best in a quiet room</div>
 </div>
 
 <div id="hud" class="off">
   <div id="cross"></div>
   <div id="compass"><canvas width="1040" height="68"></canvas></div>
+  <div id="pillK" title="Kills"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="7"/><path d="M12 2v5M12 17v5M2 12h5M17 12h5"/></svg><b id="kN">0</b></div>
+  <div id="mini"><canvas width="440" height="440"></canvas><div class="info" id="miniInfo"></div></div>
   <div id="clock"><svg id="clockIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></svg><div><span id="clockT">08:00</span><small id="clockW">Clear</small></div></div>
   <div id="place"></div>
-  <div id="mini"><canvas width="440" height="440"></canvas><div class="info" id="miniInfo"></div></div>
+  <div id="feed"></div>
   <div id="toast"></div>
-  <div id="hp"><i id="hpBar"></i></div>
   <div id="prompt" class="hidden"></div>
   <div id="xh"></div>
   <div id="jz"></div>
   <div id="where"></div>
-  <div id="armor"><i id="armorBar"></i></div>
-  <div id="inv"></div>
-  <div id="wpn" class="hidden"><div id="wName"></div><div id="wAmmo"></div><div id="wHint">B reload &middot; 1 2 switch &middot; Z medkit</div></div>
-  <div id="slots" class="hidden"></div>
-  <div id="useBar"><span id="useTxt"></span><div class="tr"><i id="useFill"></i></div></div>
+  <div id="useBar"><span id="useTxt"></span><div class="tr"><i id="useFill"></i></div><small>Stand still &middot; moving cancels it</small></div>
+  <div id="hb">
+    <div id="inv"></div>
+    <div id="wrow"><div id="slots"></div><div id="wpn" class="hidden"><div id="wMode"></div><div id="wName"></div><div id="wAmmo"></div></div></div>
+    <div id="vitals">
+      <button class="sup none" id="supM" title="Medkit (M)"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M9 3h6v6h6v6h-6v6H9v-6H3V9h6z"/></svg><kbd>M</kbd><b id="nM">0</b></button>
+      <div id="hpWrap"><div id="armor"><span id="armorNum"></span><div class="at"><i id="armorBar"></i></div></div><div class="hrow"><span id="hpNum">100</span><div id="hp"><i id="hpBar"></i></div></div></div>
+      <button class="sup none" id="supB" title="Bandage (B)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="8.5" width="20" height="7" rx="3.5" transform="rotate(-35 12 12)"/><path d="M10 10.5l4 3M12.5 9.3l3 4.2" transform="rotate(-35 12 12)"/></svg><kbd>B</kbd><b id="nB">0</b></button>
+    </div>
+  </div>
   <div id="stunt"></div>
   <div id="bars"><u></u><u></u></div>
   <div id="wp"><div class="d"></div><div class="l"><b></b><small></small></div><div class="a"></div></div>
@@ -51,50 +69,69 @@ export default `<canvas id="view" tabindex="0"></canvas>
   <div id="boss" class="hidden"><div class="bn" id="bossN">Elder Rex</div><div class="bb"><i id="bossB"></i></div></div>
   <div id="banner"><small id="bnSub"></small><b id="bnTx"></b></div>
   <div id="note" class="hidden"><small id="ntBy"></small><b id="ntT"></b><p id="ntX"></p></div>
-  <div id="veh" class="hidden"><canvas id="vGauge" width="330" height="188"></canvas><div class="vfoot"><span id="vTrick"></span><span id="vScore"></span></div></div>
-  <div id="tips"><b>Esc</b> menu &nbsp; <b>M</b> map &nbsp; <b>E</b> drive jeep / bike / truck &nbsp; <b>F</b> torch<br><b>Tab</b> bag &nbsp; <b>1-7</b> weapons<span class="open-only"><br><b>R</b> rain &nbsp; <b>T</b> freeze time &nbsp; <b>[ ]</b> time &nbsp; <b>G</b> fly</span></div>
+  <div id="veh" class="hidden"><div class="vsp"><b id="vSpd">0</b><small>km/h</small></div><div class="vrow"><span id="vGear">N</span><i class="vboost" id="vBoostW"><u id="vBoost"></u></i></div><div class="vfoot"><span id="vTrick"></span><span id="vScore"></span></div></div>
+  <div id="tips"><b>Esc</b> menu &nbsp; <b>N</b> map &nbsp; <b>Tab</b> bag &nbsp; <b>1 2 3</b> weapons &nbsp; <b>M</b> medkit &nbsp; <b>B</b> bandage<span class="open-only"><br><b>K</b> rain &nbsp; <b>T</b> freeze time &nbsp; <b>[ ]</b> time &nbsp; <b>G</b> fly</span></div>
 </div>
 <div id="scope"><svg viewBox="-50 -50 100 100" preserveAspectRatio="xMidYMid meet"><g stroke="#000" fill="none"><circle r="45" stroke-width=".6"/><line x1="-45" y1="0" x2="-3.5" y2="0" stroke-width=".35"/><line x1="3.5" y1="0" x2="45" y2="0" stroke-width=".35"/><line x1="0" y1="-45" x2="0" y2="-3.5" stroke-width=".35"/><line x1="0" y1="3.5" x2="0" y2="45" stroke-width=".35"/><line x1="-45" y1="0" x2="-14" y2="0" stroke-width=".9"/><line x1="14" y1="0" x2="45" y2="0" stroke-width=".9"/><line x1="0" y1="-45" x2="0" y2="-14" stroke-width=".9"/><line x1="0" y1="14" x2="0" y2="45" stroke-width=".9"/></g><g fill="#000"><circle cx="8" r=".5"/><circle cx="16" r=".5"/><circle cx="24" r=".5"/><circle cx="-8" r=".5"/><circle cx="-16" r=".5"/><circle cx="-24" r=".5"/><circle cy="8" r=".5"/><circle cy="16" r=".5"/><circle cy="24" r=".5"/><circle r=".35" fill="#d22"/></g></svg></div>
 <div id="dread"></div><div id="scare"></div><div id="flash"></div>
 <div id="fade"></div><div id="uw"></div><div id="rainfx"></div><div id="vig"></div><div id="hurt"></div>
 <div id="dead"><h2 id="deadT">You were mauled</h2><p id="deadS">Waking up at the cabin…</p></div>
 
-<div id="bag" class="hidden"><div class="bagwrap">
-  <div class="bagtop"><b>Inventory</b><span class="tag" id="bagMode"></span><span class="k"><kbd>Tab</kbd> / <kbd>Esc</kbd> close &middot; click to select &middot; double-click to equip or use &middot; <kbd>1</kbd>-<kbd>7</kbd> weapons</span><button id="bagX">Close</button></div>
-  <div class="bagcols">
-    <section class="bcol"><h4>Weapons</h4><div id="bSlots"></div><h4>Body armour</h4><div id="bArmor"></div><h4>Condition</h4><div id="bVitals"></div></section>
-    <section class="bcol"><h4>Backpack <small id="bWeight"></small></h4><div class="capbar"><i id="bCapBar"></i></div><div class="grid" id="bGrid"></div><div class="story-only"><h4>Story items</h4><div class="sti" id="bStory"></div></div></section>
-    <section class="bcol"><h4>Selected</h4><div id="bDetail"></div><h4>On the ground nearby</h4><div id="bGround"></div></section>
-  </div></div></div>
+<div id="bag" class="hidden">
+  <div class="bgTop">
+    <div class="bgTab"><b>INVENTORY</b><kbd>Tab</kbd></div>
+    <div class="bgMid"><span id="bgS1"></span><div class="bgClock"><b id="bgClk">12:00</b><div class="bgZone"><i id="bgZoneBar"></i></div><small id="bgZoneT"></small></div><span id="bgS2"></span></div>
+    <button id="bagX">Close &middot; Tab</button>
+  </div>
+  <div class="bgBody">
+    <section class="bgL"><h4>Equipment</h4><div id="bChar"></div><h4>Weapons <span style="font-weight:500;letter-spacing:.04em;color:var(--dim);text-transform:none">drag to arrange &middot; keys 1 2 3</span></h4><div id="bSlots"></div><h4>Quick use</h4><div id="bQuick"></div></section>
+    <section class="bgM" data-drop="bag"><div class="bgH"><b>INVENTORY</b><span id="bWeight"></span></div><div class="capbar"><i id="bCapBar"></i></div><div id="bList"></div><div class="story-only"><h4 class="story-h">Story items</h4><div id="bgStory"></div></div><div id="bDetail"></div></section>
+    <section class="bgR" data-drop="ground"><div class="bgH"><b>VICINITY</b><span id="bNearN"></span></div><div id="bGround"></div><button id="bTakeAll" class="hidden">TAKE ALL</button></section>
+  </div>
+</div>
 <div id="journal" class="hidden"><div class="panel" id="jBody"></div></div>
 <div id="ending" class="hidden"><div class="box"><small id="enS">Escape from Verdant Isle</small><h1 id="enH">You Escaped</h1>
   <p id="enP1"></p>
   <p class="rad" id="enP2"></p>
   <div id="endStats"></div><div class="acts"><button id="eKeep">Keep exploring</button><button id="eAgain" class="alt">Play the story again</button></div></div></div>
 <div id="menu" class="hidden">
-  <div class="panel">
-    <h2>Paused</h2><div class="sub" id="mSub">Verdant Isle &middot; a procedurally generated island</div>
-    <div class="sub" id="lockNote" style="display:none;color:#f2c879;margin:6px 0 10px;line-height:1.4"></div>
-    <div class="row open-only"><label>Time of day</label><input id="sTime" type="range" min="0" max="24" step="0.05"><span class="v" id="vTime"></span></div>
-    <div class="row open-only"><label>Time speed</label><div class="seg" id="segSpeed"><button data-v="0">Frozen</button><button data-v="1">Normal</button><button data-v="6">Fast</button><button data-v="30">Very fast</button></div></div>
-    <div class="row open-only"><label>Weather</label><div class="seg" id="segWeather"><button data-v="0">Clear</button><button data-v="0.55">Overcast</button><button data-v="1">Rain</button></div></div>
-    <div class="row"><label>Mouse sensitivity</label><input id="sSens" type="range" min="0.3" max="2.5" step="0.05"><span class="v" id="vSens"></span></div>
-    <div class="row"><label>Field of view</label><input id="sFov" type="range" min="55" max="100" step="1"><span class="v" id="vFov"></span></div>
-    <div class="row"><label>Volume</label><input id="sVol" type="range" min="0" max="1" step="0.02"><span class="v" id="vVol"></span></div>
-    <div class="row"><label>Render distance</label><input id="sDist" type="range" min="350" max="1800" step="50"><span class="v" id="vDist"></span></div>
-    <div class="row"><label>Render scale</label><input id="sScale" type="range" min="0.5" max="2" step="0.05"><span class="v" id="vScale"></span></div>
-    <div class="row"><label>Grass density</label><input id="sGrass" type="range" min="0" max="1" step="0.05"><span class="v" id="vGrass"></span></div>
-    <div class="row"><label>Shadows</label><div class="seg" id="segShadow"><button data-v="0">Off</button><button data-v="1">On</button></div></div>
-    <div class="row"><label>HUD</label><div class="seg" id="segHud"><button data-v="0">Minimal</button><button data-v="1">Full</button></div></div>
-    <div class="row open-only"><label>Horror events</label><div class="seg" id="segHorror"><button data-v="0">Off</button><button data-v="0.5">Mild</button><button data-v="1">Full</button></div></div>
-    <div class="actions"><button id="bJournal" class="story-only">Journal (J)</button><button id="bBag">Bag (Tab)</button><button id="bStory" class="story-only">Restart story</button><button id="bMode">Switch mode</button></div>
-    <div class="actions"><button id="bTele" class="open-only">Teleport to cabin</button><button id="bPhoto">Take photo</button><button class="primary" id="bResume">Resume</button></div>
-    <div class="help"><div><b>WASD</b>move</div><div><b>Arrows</b>look if no mouse lock</div><div><b>Shift</b>sprint</div><div><b>Space</b>jump</div><div><b>C</b>crouch</div><div><b>F</b>torch</div><div class="open-only"><b>G</b>fly</div><div><b>Tab</b>bag</div><div><b>M</b>map</div><div><b>H</b>hide HUD</div><div class="story-only"><b>J</b>journal</div><div class="story-only"><b>Y</b>switch goal</div><div><b>1-7</b>weapons</div><div><b>RMB</b>aim</div><div><b>B</b>reload</div><div><b>Z</b>heal</div><div><b>P</b>photo</div><div><b>E</b>drive / exit</div><div><b>V</b>view</div><div><b>Space</b>handbrake</div><div><b>Shift</b>boost</div><div><b>R</b>flip upright</div></div>
+  <div class="mTop">
+    <div class="mTab"><b>ESC</b> PAUSED</div>
+    <div class="sub" id="mSub">Verdant Isle &middot; a procedurally generated island</div>
+    <button class="mX" id="bResumeTop" type="button">Resume</button>
+    <div class="sub" id="lockNote" style="display:none;color:#f2c879;line-height:1.4"></div>
+  </div>
+  <div class="mBody">
+    <section class="mp open-only"><h4>Game</h4>
+      <div class="row open-only"><label>Time of day</label><input id="sTime" type="range" min="0" max="24" step="0.05"><span class="v" id="vTime"></span></div>
+      <div class="row sg open-only"><label>Time speed</label><div class="seg" id="segSpeed"><button data-v="0">Frozen</button><button data-v="1">Normal</button><button data-v="6">Fast</button><button data-v="30">Very fast</button></div></div>
+      <div class="row sg open-only"><label>Weather</label><div class="seg" id="segWeather"><button data-v="0">Clear</button><button data-v="0.55">Overcast</button><button data-v="1">Rain</button></div></div>
+      <div class="row sg open-only"><label>Horror events</label><div class="seg" id="segHorror"><button data-v="0">Off</button><button data-v="0.5">Mild</button><button data-v="1">Full</button></div></div>
+    </section>
+    <section class="mp"><h4>Controls &amp; audio</h4>
+      <div class="row"><label>Mouse sensitivity</label><input id="sSens" type="range" min="0.3" max="2.5" step="0.05"><span class="v" id="vSens"></span></div>
+      <div class="row"><label>Field of view</label><input id="sFov" type="range" min="55" max="100" step="1"><span class="v" id="vFov"></span></div>
+      <div class="row"><label>Volume</label><input id="sVol" type="range" min="0" max="1" step="0.02"><span class="v" id="vVol"></span></div>
+      <div class="row sg"><label>Ambient music</label><div class="seg" id="segAmbient"><button data-v="0">Off</button><button data-v="1">On</button></div></div>
+      <div class="row sg"><label>HUD</label><div class="seg" id="segHud"><button data-v="0">Minimal</button><button data-v="1">Full</button></div></div>
+    </section>
+    <section class="mp"><h4>Graphics</h4>
+      <div class="row"><label>Render distance</label><input id="sDist" type="range" min="350" max="1800" step="50"><span class="v" id="vDist"></span></div>
+      <div class="row"><label>Render scale</label><input id="sScale" type="range" min="0.5" max="2" step="0.05"><span class="v" id="vScale"></span></div>
+      <div class="row"><label>Grass density</label><input id="sGrass" type="range" min="0" max="1" step="0.05"><span class="v" id="vGrass"></span></div>
+      <div class="row sg"><label>Shadows</label><div class="seg" id="segShadow"><button data-v="0">Off</button><button data-v="1">On</button></div></div>
+    </section>
+    <section class="mp wide"><h4>Actions</h4>
+      <div class="actions"><button id="bJournal" class="story-only">Journal (J)</button><button id="bBag">Bag (Tab)</button><button id="bStory" class="story-only">Restart story</button><button id="bTele" class="open-only">Teleport to cabin</button><button id="bPhoto">Take photo</button><button id="bMode">Main menu</button><button class="primary" id="bResume">Resume</button></div>
+    </section>
+    <section class="mp wide"><h4>Keys</h4>
+      <div class="help"><div><b>WASD</b>move</div><div><b>Arrows</b>look if no mouse lock</div><div><b>Shift</b>sprint</div><div><b>Space</b>jump</div><div><b>C</b>crouch</div><div><b>F</b>torch</div><div class="open-only"><b>G</b>fly</div><div><b>Tab</b>bag</div><div><b>N</b>map</div><div><b>H</b>hide HUD</div><div class="story-only"><b>J</b>journal</div><div class="story-only"><b>Y</b>switch goal</div><div><b>1 2 3</b>weapons</div><div><b>RMB</b>aim</div><div><b>R</b>reload</div><div><b>M</b>medkit</div><div><b>B</b>bandage</div><div><b>P</b>photo</div><div><b>E</b>drive / exit</div><div><b>V</b>view</div><div><b>Space</b>handbrake</div><div><b>Shift</b>boost</div><div><b>R</b>flip upright</div></div>
+    </section>
   </div>
 </div>
 <div id="lids"><u></u><u></u></div>
-<div id="bigmap" class="hidden"><canvas width="1400" height="1400"></canvas><div id="mapObj"></div><div class="cap">M or Esc to close &middot; click a goal to track it &middot; Y switches goal in game<span class="open-only"> &middot; double-click the map to teleport</span></div></div>
+<div id="bigmap" class="hidden"><canvas width="1400" height="1400"></canvas><div id="mapObj"></div><div class="cap">N or Esc to close &middot; click a goal to track it &middot; Y switches goal in game<span class="open-only"> &middot; double-click the map to teleport</span></div></div>
 
 <div id="shot" class="hidden"><img id="shotImg" alt="Screenshot of the island"><div class="cap">Right-click or long-press the picture to save it &middot; click anywhere to close</div></div>
 
-<div id="touch" class="hidden"><div id="stick"><i></i></div><div id="tbtns"><button id="tEnter" class="hidden">DRIVE</button><button id="tJump">JUMP</button><button id="tRun">RUN</button><button id="tFire" class="hidden">FIRE</button></div></div>`;
+<div id="touch" class="hidden"><div id="stick"><i></i></div><div id="tbtns"><button id="tEnter" class="hidden">DRIVE</button><button id="tJump">JUMP</button><button id="tRun">RUN</button><button id="tFire" class="hidden">FIRE</button><button id="tBag">BAG</button></div></div>`;

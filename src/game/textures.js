@@ -1,6 +1,8 @@
 // All textures are generated procedurally at start-up (no external assets).
 import * as THREE from 'three';
 import { tfbm, tnoise, tvoronoi, tfbmXY, normalsFromHeight, mulberry32, clamp, lerp, smoothstep } from './noise.js';
+import { LAND } from './custom/land.js';
+import { loadImage, textureUrl, setStatus } from './custom/runtime.js';
 
 export const TEX = { aniso: 8 };
 const yieldUI = () => new Promise((r) => setTimeout(r, 0));
@@ -123,14 +125,39 @@ const L0 = {
 const NSTR = { grass: 2.6, forest: 3.4, rock: 6.0, sand: 2.2, snow: 1.2, dirt: 4.2 };
 const LAYER_ORDER = ['grass', 'forest', 'rock', 'sand', 'snow', 'dirt'];
 
+// a picture from custom/land.js drawn into one 512 x 512 layer (tiled `repeat` times): { rgba, H, nrm|null }, or null = keep the procedural layer
+async function customLayer(name) {
+  const cfg = LAND[name]; if (!cfg || !cfg.file) return null;
+  const sid = 'land.' + name;
+  const draw = async (file, tint) => {
+    const im = await loadImage(textureUrl(file));
+    const rep = Math.max(1, Math.min(8, Math.round(cfg.repeat || 1))), cell = TS / rep, c = mk(TS, TS), ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    for (let y = 0; y < rep; y++) for (let x = 0; x < rep; x++) ctx.drawImage(im, x * cell, y * cell, cell, cell);
+    const d = ctx.getImageData(0, 0, TS, TS);
+    if (tint != null) { const r = ((tint >> 16) & 255) / 255, g = ((tint >> 8) & 255) / 255, b = (tint & 255) / 255; for (let i = 0; i < TS * TS; i++) { d.data[i * 4] *= r; d.data[i * 4 + 1] *= g; d.data[i * 4 + 2] *= b; d.data[i * 4 + 3] = 255; } }
+    return d.data;
+  };
+  try {
+    setStatus(sid, { state: 'loading', file: cfg.file });
+    const rgba = await draw(cfg.file, cfg.tint);
+    const H = new Float32Array(TS * TS); for (let i = 0; i < TS * TS; i++) H[i] = lum(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]);
+    let nrm = null;
+    if (cfg.normal) { try { nrm = await draw(cfg.normal, null); } catch (e) { console.warn(`[custom model] ${sid}: normal map ${cfg.normal}: ${e.message} - bumps are made from the picture instead`); } }
+    setStatus(sid, { state: 'using', file: cfg.file, note: nrm ? 'with normal map' : undefined });
+    return { rgba, H, nrm };
+  } catch (e) { setStatus(sid, { state: 'fallback', file: cfg.file, reason: (e && e.message) || String(e) }); return null; }
+}
+
 export async function makeTerrainArrays(progress = () => { }) {
   const n = LAYER_ORDER.length;
   const alb = new Uint8Array(TS * TS * 4 * n), nrm = new Uint8Array(TS * TS * 4 * n);
   for (let i = 0; i < n; i++) {
     const name = LAYER_ORDER[i];
-    const { rgba, H } = L0[name]();
+    const cu = await customLayer(name);
+    const { rgba, H } = cu || L0[name]();
     alb.set(rgba, i * TS * TS * 4);
-    nrm.set(normalsFromHeight(H, TS, TS, NSTR[name] * 5), i * TS * TS * 4);
+    nrm.set(cu && cu.nrm ? cu.nrm : normalsFromHeight(H, TS, TS, NSTR[name] * 5 * (cu && cu.bump != null ? cu.bump : (cu ? (LAND[name].bump == null ? 1 : LAND[name].bump) : 1))), i * TS * TS * 4);
     progress(i / n, 'Weathering the ground');
     await yieldUI();
   }

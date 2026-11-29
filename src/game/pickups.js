@@ -81,7 +81,7 @@ export function makePickups(scene, ctx) {
     const beam = new THREE.Mesh(beamGeo, beamMat(T.col)); beam.position.y = 0.1; beam.frustumCulled = false; g.add(beam);
     const ring = new THREE.Mesh(new THREE.RingGeometry(0.55, 0.7, 24), new THREE.MeshBasicMaterial({ color: T.col, transparent: true, opacity: 0.7, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })); ring.rotation.x = -Math.PI / 2; ring.position.y = 0.06; g.add(ring);
     g.visible = false; scene.add(g);
-    const it = { kind, x, y, z, g, mesh, beam, ring, taken: false, ph: rng() * 6, dim: o.dim || 0, lock: !!o.lock }; items.push(it); if (kind === 'relic') weapons.S.relicsTotal++; return it;
+    const it = { kind, x, y, z, g, mesh, beam, ring, taken: false, ph: rng() * 6, dim: o.dim || 0, lock: !!o.lock, dropped: !!o.dropped }; items.push(it); if (kind === 'relic' && !o.dropped) weapons.S.relicsTotal++; return it;
   }
   const ground = (x, z, up = 0.1) => groundH(x, z) + up;
   const near = (x, z, kind, dx = 0, dz = 0) => add(kind, x + dx, ground(x + dx, z + dz), z + dz);
@@ -152,7 +152,7 @@ export function makePickups(scene, ctx) {
   return {
     items, add, TYPES, take, models: M,
     /** throw an item from the bag onto the ground in front of the player; it can't be re-collected until the player walks away */
-    drop(kind, x, y, z, dim = 0) { const a = rng() * 6.283, r = 0.9 + rng() * 0.5, px = x + Math.cos(a) * r, pz = z + Math.sin(a) * r; return add(kind, px, Math.max(groundH(px, pz) + 0.1, y), pz, { lock: true, dim }); },
+    drop(kind, x, y, z, dim = 0) { const a = rng() * 6.283, r = 0.9 + rng() * 0.5, px = x + Math.cos(a) * r, pz = z + Math.sin(a) * r; return add(kind, px, Math.max(groundH(px, pz) + 0.1, y), pz, { lock: true, dim, dropped: true }); },
     nearby(x, z, y, r = 4) { return items.filter((it) => !it.taken && Math.hypot(it.x - x, it.z - z) < r && Math.abs(it.y - y) < 4); },
     update(t, dt, pl) {
       tNow = t;

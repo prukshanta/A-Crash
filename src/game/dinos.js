@@ -3,6 +3,7 @@
 // (same vertex-shader skeleton as the animals) and exposes the target interface the weapons use: hp / dead / hitSpheres() / damage().
 import * as THREE from 'three';
 import { SPECIES } from './animal_geo.js';
+import { hitVolume } from './hitfill.js';
 import { makeMaterial } from './animal_mat.js';
 import { DINOS, CREATURES, lookOf } from './creatures/index.js';
 import { bind as bindModel, beginFrame as modelFrame } from './creatures/model_runtime.js';
@@ -38,9 +39,10 @@ export function makeDinos(scene, ctx) {
       hp: cfg.hp, max: cfg.hp, dead: false, deadT: 0, fall: 0, hurtT: 0, angry: 0, leader: null, pack: null, flank: 0, circ: { x, z, r: cfg.r * 0.8 }, dormant: false, lastStep: 0, tail: 0.3, graze: 0, wasChase: false,
     };
     a.mesh.scale.setScalar(a.scale); a.radius = cfg.r * a.scale;
+    const hv = hitVolume(sp, kind, sp.hit); a.bound = { y: hv.y * a.scale, r: hv.r * a.scale };      // hand-placed spheres + gap fillers (hitfill.js)
     a.hitSpheres = (out) => {
-      const c = Math.cos(a.h), s = Math.sin(a.h), k = a.scale, oy = a.dead ? 0 : 0;
-      for (const [lx, ly, r, head] of sp.hit) { const fx = lx * k, fy = ly * k; if (a.dead) out.push([a.x + (c * fx) * (1 - a.fall) - s * fy * a.fall * 0.2, a.y + fy * (1 - a.fall) + r * k * 0.6, a.z + (s * fx) * (1 - a.fall) + c * fy * a.fall * 0.2, r * k, 0]); else out.push([a.x + c * fx, a.y + fy + oy, a.z + s * fx, r * k, head ? 1 : 0]); }
+      const c = Math.cos(a.h), s = Math.sin(a.h), k = a.scale;
+      for (const [lx, ly, r, head, lz = 0] of hv.list) { const fx = lx * k, fy = ly * k, fz = lz * k; if (a.dead) out.push([a.x + (c * fx) * (1 - a.fall) - s * fy * a.fall * 0.2, a.y + fy * (1 - a.fall) + r * k * 0.6, a.z + (s * fx) * (1 - a.fall) + c * fy * a.fall * 0.2, r * k, 0]); else out.push([a.x + c * fx - s * fz, a.y + fy, a.z + s * fx + c * fz, r * k, head ? 1 : 0]); }
     };
     a.kx = 0; a.kz = 0; a.mass = MASS[kind] || 3;
     a.push = (vx, vz) => { const k = 1 / a.mass; a.kx += vx * k; a.kz += vz * k; const sp = Math.hypot(a.kx, a.kz); if (sp > 20) { a.kx *= 20 / sp; a.kz *= 20 / sp; } a.speed *= 0.7; };

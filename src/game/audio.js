@@ -1,11 +1,17 @@
 // Procedural audio (WebAudio) - with an optional slot for YOUR OWN sound file on every sound.
-// The always-on background bed (wind, lake water, crickets, birds, owls, the other-world drone) is switched off
-// (AMBIENT = 0); what remains is event and place sound: rain, thunder, campfire, volcano, footsteps, animal calls, engines, UI.
+// The always-on background bed (wind, lake water, crickets, birds, owls, the other-world drone) and the soft ambient music pad are OFF
+// by default (AMBIENT = 0) and are switched on by the player: Settings > "Ambient music" (audio.setAmbient). What always plays is event
+// and place sound: rain, thunder, campfire, volcano, footsteps, animal calls, engines, UI.
 import { waterSurface } from './world.js';
-const AMBIENT = 0;
+let AMBIENT = 0;
 import { clamp, mulberry32 } from './noise.js';
 
 const TAU = Math.PI * 2;
+
+// Built-in (generated) ambient layers. These only matter when "Ambient music" is switched on in Settings.
+// Set one to false to silence that generated layer for good. Your own files in SOUNDS are not affected by these switches.
+const BUILTIN_PAD = false;       // the generated soft chord pad (a low, steady hum). Used only when  music: ''  in SOUNDS. Put a file in `music` for real music.
+const BUILTIN_CRICKETS = true;   // the generated night crickets (a high chirping tone that can sound like a buzz). Used only when  crickets: ''  in SOUNDS.
 
 // =====================================================================================================================
 //  YOUR SOUNDS  -  type a file name next to any sound below
@@ -29,7 +35,7 @@ const TAU = Math.PI * 2;
 export const AUDIO_DIR = '/audio/';
 export const SOUNDS = {
   // ---- animals & dinosaurs (the game asks for these names; the calls get quieter / duller with distance) ----
-  moo: 'moo2.wav',            // cow
+ moo: 'moo2.wav',            // cow
   moo2: 'moo1.wav',           // cow, short (hurt / dying)
   whinny: 'horse1.wav',         // horse
   snort: 'horse2.wav',          // horse, scared / hurt
@@ -111,11 +117,14 @@ export const SOUNDS = {
   lake: 'lake.mp3',           // AMBIENT only
   crickets: 'cricket.wav',       // AMBIENT only
   dimension: 'another.mp3',     // AMBIENT only (dinosaur world air)
+  music: '',          // AMBIENT only: your own ambient music track (a seamless loop); empty = the built-in soft pad
 };
 // default loudness of each loop before your own `vol` (files are usually much louder than the built-in noise beds)
-const LOOP_BASE = { rain: 0.6, wind: 0.5, lake: 0.5, fire: 0.6, crickets: 0.35, volcano: 0.8, lava: 0.4, dimension: 0.4, helicopter: 0.6, engine_car: 0.5, engine_bike: 0.5, engine_truck: 0.5, tyre: 0.4, rumble: 0.5, horror: 0.5 };
+const LOOP_BASE = { music: 0.5, rain: 0.6, wind: 0.5, lake: 0.5, fire: 0.6, crickets: 0.35, volcano: 0.8, lava: 0.4, dimension: 0.4, helicopter: 0.6, engine_car: 0.5, engine_bike: 0.5, engine_truck: 0.5, tyre: 0.4, rumble: 0.5, horror: 0.5 };
 // pitch range of the loops whose pitch follows revs
 const LOOP_RATE = { engine_car: [0.6, 1.8], engine_bike: [0.6, 1.8], engine_truck: [0.6, 1.8], helicopter: [0.85, 1.2] };
+// chord voices (Hz) of the ambient pad: Cmaj7, Am9, Fmaj7, G6
+const CHORDS = [[130.8, 164.8, 196, 246.9], [110, 164.8, 196, 246.9], [87.3, 130.8, 220, 329.6], [98, 146.8, 246.9, 329.6]];
 const GUN_KINDS = ['rifle', 'smg', 'revolver', 'shotgun', 'sniper', 'launcher'];
 const isUrl = (f) => /^(https?:)?\/\//.test(f) || f.startsWith('/');
 
@@ -158,6 +167,7 @@ export class Audio {
       const fl = c.createBiquadFilter(); fl.type = type; fl.frequency.value = f; fl.Q.value = q;
       const gn = c.createGain(); gn.gain.value = g; s.connect(fl); fl.connect(gn); gn.connect(dest || this.lp); return { s, fl, gn };
     };
+    // FIX 2: this.wind must exist - update() reads this.wind.gn / this.wind.fl every frame (it was commented out, which threw a TypeError each frame)
     this.wind = loop(this.pink, 'lowpass', 520, 0.3, 0);
     this.wind2 = loop(this.pink, 'bandpass', 900, 0.7, 0);
     // calm lake: two steady, low-passed layers panned toward the nearest shore. No modulation at all.
@@ -172,6 +182,18 @@ export class Audio {
     this.volcLo = loop(this.pink, 'lowpass', 70, 0.7, 0); this.volcMid = loop(this.pink, 'bandpass', 180, 0.6, 0);
     this.lavaHi = loop(this.white, 'bandpass', 1900, 0.9, 0);
     this.dimDrone = loop(this.pink, 'lowpass', 140, 0.5, 0); this.dimAir = loop(this.pink, 'bandpass', 620, 0.4, 0);
+    // ambient music: a slow, soft pad. Four voices glide between warm chords every ~20 s; silent unless "Ambient music" is on.
+    // FIX 1: the breathing LFO now drives a SEPARATE gain stage in series (mb). Before, it was added straight onto the on/off gate (mg.gain),
+    // so the gate swung between -0.22 and +0.22 even with AMBIENT = 0 and the pad buzzed constantly. Now mg.gain is a true gate that only update() touches.
+    {
+      const mg = c.createGain(); mg.gain.value = 0;      // MASTER level: only update() drives this (stays 0 while AMBIENT is off)
+      const mb = c.createGain(); mb.gain.value = 0.78;   // breathing stage in SERIES: 0.78 +/- 0.22, can never open the gate by itself
+      const mf = c.createBiquadFilter(); mf.type = 'lowpass'; mf.frequency.value = 900; mf.Q.value = 0.3;
+      mf.connect(mb); mb.connect(mg); mg.connect(this.bus);
+      const voices = [0, 1, 2, 3].map((i) => { const o = c.createOscillator(); o.type = i % 2 ? 'triangle' : 'sine'; o.frequency.value = CHORDS[0][i]; o.detune.value = (i - 1.5) * 6; const og = c.createGain(); og.gain.value = i === 0 ? 0.34 : 0.22; o.connect(og); og.connect(mf); o.start(); return o; });
+      const lfo = c.createOscillator(); lfo.frequency.value = 0.07; const lg = c.createGain(); lg.gain.value = 0.22; lfo.connect(lg); lg.connect(mb.gain); lfo.start();   // slow breathing
+      this.music = { g: mg, f: mf, voices, chord: 0, next: 0 };
+    }
     // crickets: soft amplitude-modulated sines
     this.crick = [];
     for (const f of [4300, 5100, 3900]) {
@@ -207,6 +229,8 @@ export class Audio {
     this._loadSamples();   // your own files (SOUNDS at the top); the built-in sounds play until they have loaded
   }
   setVolume(v) { this.vol = v; if (this.master) this.master.gain.value = v; }
+  /** Ambient music + nature bed on / off (the levels fade in and out by themselves) */
+  setAmbient(on) { AMBIENT = on ? 1 : 0; this.ambient = AMBIENT; }
   suspend(s) { if (!this.ctx) return; s ? this.ctx.suspend() : this.ctx.resume(); }
 
   // ---------------------------------------------------------------- your own sound files (see SOUNDS at the top of this file)
@@ -495,7 +519,14 @@ export class Audio {
     // crickets
     const cg = AMBIENT * clamp(night * (1 - rain) * 0.5 * (1 - clamp(py / 120, 0, 0.7)), 0, 1);
     if (lv('crickets', cg * mute * (indoors ? 0.4 : 1), 1.5)) this.crick.forEach((g) => set(g.gain, 0, 0.5));
-    else this.crick.forEach((g, i) => set(g.gain, cg * 0.008 * (i === 0 ? 1 : 0.7) * mute * (indoors ? 0.4 : 1), 1.5));
+    else this.crick.forEach((g, i) => set(g.gain, (BUILTIN_CRICKETS ? cg * 0.008 : 0) * (i === 0 ? 1 : 0.7) * mute * (indoors ? 0.4 : 1), 1.5));
+    // ambient music pad (or your own track)
+    {
+      const M = this.music;
+      if (this.t > M.next) { M.chord = (M.chord + 1) % CHORDS.length; M.voices.forEach((o, i) => set(o.frequency, CHORDS[M.chord][i], 2.6)); M.next = this.t + 18 + this.rng() * 6; }
+      set(M.f.frequency, 760 + 260 * Math.sin(this.t * 0.11), 0.5);
+      if (lv('music', AMBIENT * (indoors ? 0.7 : 1) * mute, 2.5)) set(M.g.gain, 0, 0.5); else set(M.g.gain, BUILTIN_PAD ? AMBIENT * 0.075 * (indoors ? 0.7 : 1) * mute : 0, 2.5);
+    }
     // birds / owls / thunder
     if (!under) {
       if (AMBIENT && this.t > this.next.bird) {

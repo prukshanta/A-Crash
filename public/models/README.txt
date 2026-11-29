@@ -14,3 +14,13 @@ Full guide with every option:  src/game/creatures/README.md
 sample_quadruped.glb is a tiny animated test dummy (idle / walk / run / attack / death). To see the importer work right away, open
 src/game/creatures/horse.js and set   model: { file: 'sample_quadruped.glb' }   - the horses become blocky four-legged dummies that
 walk and run. Set it back to null to get the normal horse. Delete this file whenever you like.
+
+----------------------------------------------------------------------------------------------------
+Also here: models for the game's own things (cars, bikes, trucks, birds, stones, grass)
+----------------------------------------------------------------------------------------------------
+Open  http://localhost:3000/models  (the Models Lab), choose what the model is for and drop the file on the page. Then copy the block it prints into
+the matching file in  src/game/custom/  (vehicles.js, birds.js, rocks.js, grass.js). Ground pictures go in  public/textures/  and  land.js.
+Guide: src/game/custom/README.md
+
+The sample_car / sample_bike / sample_truck / sample_bird / sample_rock / sample_tuft .glb files are tiny test models.
+Try one: in src/game/custom/vehicles.js set the car's   file: 'sample_car.glb'   and drive it. You can delete these files whenever you like.

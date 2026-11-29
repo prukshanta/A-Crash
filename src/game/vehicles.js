@@ -5,9 +5,10 @@
 import * as THREE from 'three';
 import { world, groundH, waterSurface, HALF, CELL, W, MAIN, DINO } from './world.js';
 import { clamp } from './noise.js';
+import { VEHICLE_MODELS, VEHICLE_GUIDE } from './custom/vehicles.js';
+import { STATUS as CUSTOM_STATUS, setStatus, pickFile, loadConfigured, fitModel, findWheels, kit } from './custom/runtime.js';
 import { FX } from './fx.js';
 import { buildJeep, buildBike, buildTruck, JEEP, BIKE, TRUCK, RIDER, poseRider, makeRig, makeVehicleMaterial } from './vehicle_models.js';
-import { makeGauge } from './gauge.js';
 
 const V3 = THREE.Vector3, Q4 = THREE.Quaternion, M4 = THREE.Matrix4, G = 9.81, TAU = Math.PI * 2;
 const $ = (id) => (typeof document !== 'undefined' ? document.getElementById(id) : null);
@@ -51,9 +52,9 @@ function castRay(A, ru, maxT, hint, o) {
 }
 // per-vehicle tuning. fPeak: engine force at standstill (N); vmax/vrev: top speeds (m/s); grip: tyre grip multiplier
 const TUNE = {
-  jeep: { aLat: 0.78, slipD: 0.7, slipK: 10, holdG: 8, handMu: 0.6, fPeak: 9400, vmax: 33, vrev: 9, drag: 0.46, brakeMax: 4600, arb: 0.9, lift: 0.45, liftY: 0.55, lat: 1.15, grip: 1, maxSteer: 0.5, minSteer: 0.075, rollRes: 1, gears: [0, 7, 14, 22, 34], crashV: 13, holdK: 1, wade: 1, nS: 0.9, nMin: 0.3, feetD: 0.4, dust: 1, exit: 1.9, thrUp: 14, thrDn: 22 },
-  bike: { aLat: 0.7, slipD: 0.7, slipK: 10, holdG: 8, handMu: 0.42, fPeak: 2150, vmax: 39, vrev: 6, drag: 0.17, brakeMax: 1500, arb: 0, lift: 0.38, liftY: 0.72, lat: 1.15, grip: 1, maxSteer: 0.62, minSteer: 0.06, rollRes: 1, gears: [0, 6, 12, 19, 27, 42], crashV: 10, holdK: 1, wade: 1, nS: 0.6, nMin: 0.3, feetD: 0.4, dust: 0.8, exit: 1.9, thrUp: 6.5, thrDn: 15 },
-  truck: { aLat: 0.5, slipD: 0.7, slipK: 12, holdG: 8, handMu: 0.62, fPeak: 24500, vmax: 31, vrev: 8, drag: 1.25, brakeMax: 26000, arb: 0.55, lift: 1.0, liftY: 1.0, lat: 1.2, grip: 1.35, maxSteer: 0.46, minSteer: 0.07, rollRes: 1.35, gears: [0, 6, 12, 19, 31], crashV: 19, holdK: 0.35, wade: 2.1, nS: 1.3, nMin: 0.12, feetD: 0.3, dust: 1.9, exit: 3.3, thrUp: 9, thrDn: 16 },
+  jeep: { aLat: 1.05, slipD: 0.7, slipK: 10, holdG: 8, handMu: 0.74, eb: 2.6, stick: 6.5, kS: 5, drift: 0.62, cl: { tilt: 0.7, pull: 0.5, from: 0.25, max: 1.0, bite: 0.8, bf: 0.3, slow: 0.8 }, fPeak: 9400, vmax: 33, vrev: 9, drag: 0.46, brakeMax: 4600, arb: 0.9, lift: 0.45, liftY: 0.55, lat: 1.15, grip: 1, maxSteer: 0.5, minSteer: 0.075, rollRes: 1, gears: [0, 7, 14, 22, 34], crashV: 13, holdK: 1, wade: 1, nS: 0.9, nMin: 0.3, feetD: 0.4, dust: 1, exit: 1.9, thrUp: 14, thrDn: 22 },
+  bike: { aLat: 1.05, slipD: 0.7, slipK: 10, holdG: 8, handMu: 0.66, eb: 3.0, stick: 3.5, kS: 4, drift: 0.55, cl: { tilt: 0.8, pull: 0.55, from: 0.22, max: 1.0, bite: 0.9, bf: 0.2, slow: 0.8, pitchOnly: true }, fPeak: 2150, vmax: 39, vrev: 6, drag: 0.17, brakeMax: 1500, arb: 0, lift: 0.38, liftY: 0.72, lat: 1.15, grip: 1, maxSteer: 0.62, minSteer: 0.06, rollRes: 1, gears: [0, 6, 12, 19, 27, 42], crashV: 10, holdK: 1, wade: 1, nS: 0.6, nMin: 0.3, feetD: 0.4, dust: 0.8, exit: 1.9, thrUp: 6.5, thrDn: 15 },
+  truck: { aLat: 0.8, slipD: 0.7, slipK: 12, holdG: 8, handMu: 0.78, eb: 2.2, stick: 5.5, kS: 5, drift: 0.62, cl: { tilt: 1, pull: 0.95, from: 0.5, max: 1.55, bite: 1, bf: 0.45, slow: 0.35 }, fPeak: 24500, vmax: 31, vrev: 8, drag: 1.25, brakeMax: 26000, arb: 0.55, lift: 1.0, liftY: 1.0, lat: 1.2, grip: 1.35, maxSteer: 0.46, minSteer: 0.07, rollRes: 1.35, gears: [0, 6, 12, 19, 31], crashV: 19, holdK: 0.35, wade: 2.1, nS: 1.3, nMin: 0.12, feetD: 0.3, dust: 1.9, exit: 3.3, thrUp: 9, thrDn: 16 },
 };
 const CFG = { jeep: JEEP, bike: BIKE, truck: TRUCK };
 
@@ -73,7 +74,7 @@ export class Vehicle {
     });
     // tuning
     Object.assign(this, TUNE[kind], (globalThis.__TUNE && globalThis.__TUNE[kind]) || null);
-    c.nS = this.nS; c.nMin = this.nMin; c.robust = kind === 'truck'; c.climb = kind === 'truck';
+    c.nS = this.nS; c.nMin = this.nMin; c.robust = kind === 'truck'; c.climb = true;
     this.muAvg = 0.86; this.thrE = 0; this.wLvl = 0; this.sLvl = 0; this.frontT = 0; this.rearT = 0; this.slopeP = 0; this.cut = 0; this.slope = 0; this.trick = { kind: null, t: 0, d: 0, gap: 0 }; this.accS = 0; this.prevVf = 0;
     this.steerIn = 0; this.steer = 0; this.thr = 0; this.rpm = 0.15; this.gear = 1; this.boost = 1; this.boosting = false; this.sleep = false; this.idle = 0; this.speed = 0; this.vf = 0; this.fallen = false;
     this.occupied = false; this.contacts = 0; this.grounded = true; this.airT = 0; this.airRot = [0, 0, 0]; this.airStart = new V3(); this.airMaxH = 0; this.score = 0;
@@ -144,7 +145,9 @@ export class Vehicle {
     const vf = v.dot(fwd), thr = inp.thr, te = this.thrE, wantFwd = thr > 0.05, wantRev = thr < -0.05;
     let engine = 0, brakeIn = 0;
     const stalled = this.depthC > 1.05 * this.wade;
-    if (wantFwd) { if (vf < -1.2) brakeIn = thr; else engine = Math.max(te, 0) * this.fPeak * (this.boosting ? 1.55 : 1) * Math.max(0, 1 - Math.pow(Math.max(0, vf) / (this.vmax * (this.boosting ? 1.22 : 1)), 1.7)); }
+    // on steep ground the engine cannot hold full speed: the climb is a real effort for the jeep and the bike
+    const vcap = this.vmax * (1 - this.cl.slow * clamp((this.slope - 0.17) / 0.7, 0, 1));
+    if (wantFwd) { if (vf < -1.2) brakeIn = thr; else engine = Math.max(te, 0) * this.fPeak * (this.boosting ? 1.55 : 1) * Math.max(0, 1 - Math.pow(Math.max(0, vf) / (vcap * (this.boosting ? 1.22 : 1)), 1.7)); }
     else if (wantRev) { if (vf > 1.2) brakeIn = -thr; else engine = Math.min(te, 0) * this.fPeak * 0.5 * Math.max(0, 1 - Math.pow(Math.max(0, -vf) / this.vrev, 1.5)); }
     if (inp.brake) brakeIn = Math.max(brakeIn, 1);
     if (!this.occupied || stalled) engine = 0;
@@ -176,7 +179,7 @@ export class Vehicle {
         const dw = waterDepth(px, pz, gh); wc.depth = dw;
         const sf = surfInfo(px, pz, gh, this.wetAmt);
         // huge claw tyres bite harder the steeper the ground gets
-        const bite = c.climb ? 1 + 1.25 * clamp((Math.acos(clamp(wc.n.y, 0, 1)) - 0.45) / 0.7, 0, 1) : 1;
+        const bite = 1 + this.cl.bite * 1.25 * clamp((Math.acos(clamp(wc.n.y, 0, 1)) - this.cl.bf) / 0.7, 0, 1);
         wc.mu = sf.mu * this.grip * bite * (dw > 0.1 ? clamp(1 - dw * 1.3, 0.15, 1) : 1); wc.rr = sf.rr + dw * 0.25; wc.dirt = sf.dirt;
       } else { wc.comp += (-c.droop - wc.comp) * Math.min(1, h * 9); wc.load = 0; }
     }
@@ -208,9 +211,13 @@ export class Vehicle {
       if (stp && wc.c.front) Fx -= this.brakeMax * 1.7 * Math.tanh(vlon * 3);
       if (hand) Fx -= this.brakeMax * 1.3 * Math.tanh(vlon * 3);
       Fx -= N * wc.rr * Math.tanh(vlon * 2) * this.rollRes;
+      // engine braking: letting go of the throttle slows the machine promptly instead of letting it glide for ever
+      if (wc.c.drive && !wantFwd && !wantRev && !inp.brake && this.occupied) Fx -= (m * this.eb / nDrive) * Math.tanh(vlon * 0.9) * (hand ? 0.3 : 1);
       if (!wantFwd && !wantRev && !inp.brake) { const hold = clamp(1.1 - Math.abs(vlon) * 1.1 * this.holdK, 0, 1); Fx -= N * muX * 0.9 * hold * clamp(vlon * this.holdG, -1, 1); }
       let Fy = -muY * N * Math.tanh(vlat / (Math.abs(vlon) + this.slipD) * this.slipK);
-      const maxF = muX * N, ax = Math.max(Math.sqrt(Math.max(0, maxF * maxF - Fy * Fy)), 0.3 * maxF);
+      // when the driver is on the throttle at walking pace the drive force gets priority over the sideways force (otherwise a tiny sideways creep
+      // robs the tyre of its grip and a heavy vehicle cannot pull away on a steep slope)
+      const maxF = muX * N, floor = 0.3 + 0.55 * clamp(Math.abs(te), 0, 1) * clamp(1 - Math.abs(vlon) / 6, 0, 1) * (wantFwd || wantRev ? 1 : 0), ax = Math.max(Math.sqrt(Math.max(0, maxF * maxF - Fy * Fy)), floor * maxF);
       wc.spinSlip = Math.abs(Fx) > ax ? clamp((Math.abs(Fx) - ax) / (maxF + 1), 0, 1.5) * (Fx * vlon >= 0 ? 1 : 0.5) : 0; Fx = clamp(Fx, -ax, ax);
       // water drag at the wheel
       if (wc.depth > 0.12) { Fx -= vlon * m * 0.05 * clamp(wc.depth, 0, 1.2); }
@@ -222,8 +229,25 @@ export class Vehicle {
       _e.copy(wf).multiplyScalar(Fx); T.add(_h.copy(rt).addScaledVector(up, this.lift).cross(_e));
       _e.copy(wr).multiplyScalar(Fy); T.add(_h.copy(rt).addScaledVector(up, this.liftY).cross(_e));
     }
-    // ---- monster truck: hug the slope and claw upward
-    if (c.climb && nContact >= 2) this.climbAssist(F, T, inp, vf, stalled);
+    // ---- grip assist (arcade feel): the body is not allowed to slide sideways much, so the machine goes where its nose points
+    if (this.occupied && this.stick > 0 && nContact >= (this.is4 ? 2 : 1)) {
+      const nav = _i.set(0, 0, 0); for (const q of wh) if (q.contact) nav.add(q.n); nav.normalize();
+      const sr = _j.copy(rgt).addScaledVector(nav, -rgt.dot(nav)); const sl = sr.length();
+      if (sl > 0.2) {
+        sr.divideScalar(sl); const vl = v.dot(sr), fr = nContact / wh.length;
+        const a = clamp(-this.kS * vl, -this.stick, this.stick) * fr * (inp.hand ? 0.3 : 1) * clamp(this.muAvg / 0.86, 0.45, 1.2);
+        F.addScaledVector(sr, m * a);
+      }
+      // drift catcher: a slide is allowed up to 'drift' radians, past that the nose is pulled back towards the direction of travel (no spin-outs)
+      const vh = Math.hypot(v.x, v.z);
+      if (vf > 2.5 && vh > 2.5) {
+        _k.set(v.x / vh, 0, v.z / vh); const fh = Math.hypot(fwd.x, fwd.z) || 1, cx = (fwd.z * _k.x - fwd.x * _k.z) ; // y-component of fwd x vdir (flattened)
+        const beta = Math.asin(clamp(-cx / fh, -1, 1)), ex = beta - clamp(beta, -this.drift, this.drift);
+        if (ex !== 0) T.addScaledVector(up, c.inertia[1] * (-26 * ex - 2.2 * w.dot(up)) * clamp(nContact / wh.length * 1.5, 0, 1));
+      }
+    }
+    // ---- slope climbing: body hugs the slope, anti-tip, and the "claws" take part of the gravity pull away while the driver gives throttle
+    if (c.climb && nContact >= 2) this.climbAssist(F, T, inp, vf, stalled); else this.slope *= 1 - Math.min(1, h * 4);
     // ---- air drag / water
     const sp2 = v.lengthSq(), sp = Math.sqrt(sp2);
     if (sp > 0.01) F.addScaledVector(v, -this.drag * sp * (1 + 0.5 * (1 - up.y)));
@@ -263,19 +287,12 @@ export class Vehicle {
       if (this.wLvl > 0.01 && rearOn && !this.fallen) { const tp = this.slopeP + (rel > 0.8 ? 0.35 : 0.62) * this.wLvl; T.addScaledVector(rgt, clamp(I2 * (58 * (tp - pitchA) - 13 * pw), -7500, 7500)); }
       if (this.sLvl > 0.01 && frontOn && !this.fallen) { const tp = this.slopeP - 0.46 * this.sLvl; T.addScaledVector(rgt, clamp(I2 * (50 * (tp - pitchA) - 11 * pw), -5000, 5000)); }
     }
-    // ---- air self-levelling (weak): brings the machine back to wheels-down when the driver gives no air input
+    // ---- in the air nothing can be steered: the machine levels itself out and lands wheels-down (no roll / flip control)
     if (nContact === 0 && this.up.y > -0.3) {
-      const lean = this.leanAngle, pitch = Math.asin(clamp(fwd.y, -1, 1)), vh = Math.hypot(v.x, v.z), kR = isBike ? 1 : 0.6;
-      if (!inp.roll && Math.abs(lean) < 1.1 && this.occupied !== undefined) { const I0 = c.inertia[0]; T.addScaledVector(fwd, clamp(I0 * (7 * kR * (0 - lean) - 4.5 * kR * w.dot(fwd)), -3000, 3000)); }
-      if (!inp.pitch && Math.abs(pitch) < 0.95 && vh > 3) { const I2 = c.inertia[2], tp = clamp(Math.atan2(v.y, vh), -0.55, 0.55); T.addScaledVector(rgt, clamp(I2 * (5 * kR * (tp - pitch) - 3.5 * kR * w.dot(rgt)), -3000, 3000)); }
-    }
-    // ---- air control (stunts): works only while few wheels touch (a bike on its rear wheel is wheelie-ing, not flipping)
-    if (this.occupied && nContact < 2) {
-      const air = nContact === 0 ? 1 : 0.35, k = isBike ? 0.7 : 1, pitchOk = !isBike || nContact === 0;
-      const wb = _e.set(w.dot(fwd), w.dot(up), w.dot(rgt));                        // body-frame rates (roll, yaw, pitch)
-      const rr = inp.roll * 4.0 * k, pp = -inp.pitch * 3.6 * k, yy = -inp.yaw * 2.4 * k;     // Q/E flip, A/D roll, arrows spin
-      const dr = (inp.roll ? rr - wb.x : -wb.x * 0.15) * 7 * air, dp = pitchOk ? (inp.pitch ? pp - wb.z : -wb.z * 0.1) * 7 * air : 0, dy = (inp.yaw ? yy - wb.y : -wb.y * 0.1) * 6 * air;
-      T.addScaledVector(fwd, dr * c.inertia[0]).addScaledVector(rgt, dp * c.inertia[2]).addScaledVector(up, dy * c.inertia[1]);
+      const lean = this.leanAngle, pitch = Math.asin(clamp(fwd.y, -1, 1)), vh = Math.hypot(v.x, v.z), kR = isBike ? 1 : 0.9;
+      if (Math.abs(lean) < 1.3) { const I0 = c.inertia[0]; T.addScaledVector(fwd, clamp(I0 * (9 * kR * (0 - lean) - 6 * kR * w.dot(fwd)), -4000, 4000)); }
+      if (Math.abs(pitch) < 1.1 && vh > 3) { const I2 = c.inertia[2], tp = clamp(Math.atan2(v.y, vh), -0.6, 0.6); T.addScaledVector(rgt, clamp(I2 * (6 * kR * (tp - pitch) - 4.5 * kR * w.dot(rgt)), -4000, 4000)); }
+      T.addScaledVector(up, -w.dot(up) * c.inertia[1] * 1.6);                      // no free spinning either
     }
     // ---- integrate
     v.addScaledVector(F, h / m);
@@ -289,25 +306,31 @@ export class Vehicle {
     return nContact;
   }
 
-  // Monster-truck stabiliser. On steep ground it (1) tilts the body to lie along the slope so it cannot tip over backwards or
-  // pitch onto its nose, and (2) cancels most of the downhill pull of gravity while the driver gives it throttle ("claw" traction).
+  // Slope stabiliser, tuned per vehicle (this.cl). On steep ground it (1) tilts the body to lie along the slope so it cannot tip over
+  // backwards or pitch onto its nose, and (2) cancels part of the downhill pull of gravity while the driver gives it throttle ("claw" traction).
+  // Truck: nearly all of it, up to almost vertical. Jeep and bike: about two thirds, fading out above ~55 / ~48 degrees, so they climb with effort.
   climbAssist(F, T, inp, vf, stalled) {
-    const m = this.m, up = this.up, fwd = this.fwd, w = this.w, nav = _i.set(0, 0, 0); let n = 0;
+    const m = this.m, up = this.up, fwd = this.fwd, w = this.w, cl = this.cl, nav = _i.set(0, 0, 0); let n = 0;
     for (const wc of this.wh) if (wc.contact) { nav.add(wc.n); n++; }
     if (n < 2) return;
     nav.normalize();
     const steep = Math.acos(clamp(nav.y, 0, 1)), mis = Math.acos(clamp(up.dot(nav), -1, 1)); this.slope = steep;
     // strength: grows with the steepness, and with how far the body has pitched/rolled away from the ground (anti-wheelie, anti-tip)
-    const k = Math.max(clamp((steep - 0.5) / 0.45, 0, 1), clamp((mis - 0.1) / 0.3, 0, 1) * clamp((1.5 - mis) / 0.4, 0, 1));
+    const k = Math.max(clamp((steep - 0.45) / 0.45, 0, 1), clamp((mis - 0.1) / 0.3, 0, 1) * clamp((1.5 - mis) / 0.4, 0, 1)) * cl.tilt;
     if (k > 0.001) {
+      const Kt = 5200 * this.cfg.inertia[2] / 7200;
       _j.copy(up).cross(nav);                                                // rotation axis * sin(angle) taking 'up' onto the slope normal
-      _k.copy(w).addScaledVector(up, -w.dot(up));                            // pitch / roll rates (yaw is left alone)
-      T.addScaledVector(_j, 8 * 5200 * k).addScaledVector(_k, -5 * 5200 * k);
+      if (cl.pitchOnly) { const pj = _j.dot(this.rgt); T.addScaledVector(this.rgt, 8 * Kt * k * pj - 5 * Kt * k * w.dot(this.rgt)); }
+      else { _k.copy(w).addScaledVector(up, -w.dot(up)); T.addScaledVector(_j, 8 * Kt * k).addScaledVector(_k, -5 * Kt * k); }   // yaw is left alone
     }
     const th = this.occupied && !stalled ? Math.max(0, inp.thr) : 0;
     if (th > 0 && vf > -1) {
       _j.set(0, 1, 0).addScaledVector(nav, -nav.y); const l = _j.length();    // uphill direction in the slope plane
-      if (l > 0.05) { _j.divideScalar(l); const fu = fwd.dot(_j), ka = clamp((steep - 0.55) / 0.45, 0, 1) * clamp(fu * 1.6, 0, 1); F.addScaledVector(_j, m * G * Math.sin(steep) * 0.93 * ka * th); }
+      if (l > 0.05) {
+        _j.divideScalar(l); const fu = fwd.dot(_j);
+        const ka = clamp((steep - cl.from) / 0.3, 0, 1) * clamp((cl.max - steep) / 0.2, 0, 1) * clamp(fu * 1.6, 0, 1);
+        F.addScaledVector(_j, m * G * Math.sin(steep) * cl.pull * ka * th);
+      }
     }
   }
 
@@ -452,7 +475,49 @@ export function makeVehicles(scene, ctx) {
       v.vis.camH = 1.2; v.vis.camD = 4.6; v.vis.hl = pool.add(0xfff1d4, 26, 1.5, grp, 3.0, 0.4, 0); v.vis.hl.dynamic = true;
     }
     v.vis.hl.intensity = 0; v.spinCache = [0, 0, 0, 0]; v.name = names[kind];
-    list.push(v); return v;
+    list.push(v); v.index = list.filter((q) => q.kind === kind).length - 1; customize(v); return v;
+  }
+
+  // ------------- your own model (custom/vehicles.js): swapped in as soon as it is ready; until then (and if anything is wrong) the built-in one stays
+  const MKEY = { jeep: 'car', bike: 'bike', truck: 'truck' };
+  async function customize(v) {
+    const key = MKEY[v.kind], cfg = VEHICLE_MODELS[key], id = 'vehicle.' + key, guide = VEHICLE_GUIDE[key]; if (!cfg) return;
+    const file = pickFile(cfg, v.index);
+    try {
+      let root, label = file;
+      if (typeof cfg.build === 'function') { root = cfg.build(kit); label = 'build()'; if (!root || !root.isObject3D) throw new Error('build() must return a THREE.Group'); root.traverse((o) => { if (o.isMesh) { o.castShadow = cfg.shadows !== false; o.receiveShadow = true; } }); if (cfg.scale && cfg.scale !== 1) root.scale.multiplyScalar(cfg.scale); }
+      else if (file) {
+        const gltf = await loadConfigured(id, file); if (!gltf) return;
+        root = fitModel(gltf, { ...cfg, file }, { length: guide.length, height: guide.height }).body.root;
+      } else { setStatus(id, { state: 'builtin' }); return; }
+      const grp = v.grp, c = v.cfg;
+      root.position.set(0, -c.hCom, 0); root.updateMatrixWorld(true);
+      // wheels of the model: matched to the physics wheels by position, so they spin, steer and ride the suspension
+      let wheels = null, note = '';
+      if (cfg.wheels === 'auto') {
+        wheels = findWheels(root, c.wheels.map((w) => ({ x: w.x, z: w.z })));
+        note = wheels ? 'wheels found' : 'no wheel nodes found - the model\'s wheels stay still';
+      }
+      // take the built-in model away (everything except lights); wheels: 'builtin' keeps the game's wheels
+      for (const ch of grp.children.slice()) {
+        if (ch === root || ch.isLight) continue;
+        if (cfg.wheels === 'builtin' && v.wh.some((wc) => wc.hold === ch || wc.mesh === ch)) continue;
+        if (cfg.wheels === 'builtin' && v.kind === 'bike' && (ch === v.steerG || ch === v.swingG)) continue;
+        if (cfg.driver && (ch === v.driver || ch === v.rider)) continue;
+        grp.remove(ch);
+      }
+      if (!cfg.driver) { v.rider = null; v.rig = null; if (v.driver) v.driver.visible = false; }
+      v.susp = null;
+      if (cfg.wheels !== 'builtin') for (const wc of v.wh) { wc.hold = null; wc.mesh = null; }
+      grp.add(root);
+      if (wheels) wheels.forEach((w, i) => {
+        const wc = v.wh[i], hold = new THREE.Group(), spin = new THREE.Group(); hold.position.copy(w.c); root.add(hold); hold.add(spin); hold.updateMatrixWorld(true); spin.attach(w.node);
+        wc.cw = { hold, spin, c: w.c.clone(), hy0: wc.c.y - (c.rest - c.staticComp) };
+      });
+      if (cfg.camera) { if (cfg.camera.height) v.vis.camH = cfg.camera.height; if (cfg.camera.distance) v.vis.camD = cfg.camera.distance; }
+      if (cfg.eye) c.eye = cfg.eye;
+      v.customRoot = root; setStatus(id, { state: 'using', file: label, note });
+    } catch (e) { setStatus(id, { state: 'fallback', file, reason: (e && e.message) || String(e) }); }
   }
 
   // ------------- spawning
@@ -505,6 +570,8 @@ export function makeVehicles(scene, ctx) {
       const wc = v.wh[i];
       if (dt > 0) wc.spin += (wc.vlon + wc.spinSlip * 9 * Math.sign(v.thr || 1)) / c.R * dt * (wc.contact ? 1 : 0.9);
       const hy = wc.c.y - (c.rest - wc.comp);
+      if (wc.cw) { const k = wc.cw; k.hold.position.set(k.c.x, k.c.y + (hy - k.hy0), k.c.z); k.hold.rotation.y = -wc.steerAng; k.spin.rotation.z = -wc.spin; continue; }
+      if (!wc.hold) continue;
       if (v.kind !== 'bike') {
         wc.hold.position.set(wc.c.x, hy, wc.c.z); wc.hold.rotation.set(0, -wc.steerAng + (wc.flip ? Math.PI : 0), 0); wc.mesh.rotation.z = wc.flip ? wc.spin : -wc.spin;
       } else if (i === 0) {
@@ -540,7 +607,7 @@ export function makeVehicles(scene, ctx) {
     const up = K.has('KeyW') || K.has('ArrowUp'), dn = K.has('KeyS') || K.has('ArrowDown'), lf = K.has('KeyA') || K.has('ArrowLeft'), rt = K.has('KeyD') || K.has('ArrowRight');
     const thr = (up ? 1 : 0) - (dn ? 1 : 0) - clamp(T.mz, -1, 1) * 1, st = (rt ? 1 : 0) - (lf ? 1 : 0) + clamp(T.mx, -1, 1);
     return { thr: clamp(thr, -1, 1), steer: clamp(st, -1, 1), brake: false, hand: K.has('Space') || T.jump, boost: K.has('ShiftLeft') || K.has('ShiftRight') || T.run,
-      pitch: (K.has('KeyE') ? 1 : 0) - (K.has('KeyQ') ? 1 : 0), wheelie: K.has('KeyQ'), stoppie: K.has('KeyX'), roll: (K.has('KeyD') ? 1 : 0) - (K.has('KeyA') ? 1 : 0) + (T.mx || 0), yaw: (K.has('ArrowRight') ? 1 : 0) - (K.has('ArrowLeft') ? 1 : 0) };
+      pitch: 0, roll: 0, yaw: 0, wheelie: K.has('KeyQ'), stoppie: K.has('KeyX') };
   }
   const IDLE = { thr: 0, steer: 0, brake: false, hand: false, boost: false, pitch: 0, roll: 0, yaw: 0 };
 
@@ -582,19 +649,19 @@ export function makeVehicles(scene, ctx) {
 
   // ------------- stunts HUD
   let touchLbl = false;
-  const hud = { veh: null, gauge: null, trick: null, score: null, stunt: null, prompt: null, tEnter: null }, GW = [];
-  const MAXKMH = { jeep: 160, bike: 180, truck: 140 };
-  function bindDom() { hud.veh = $('veh'); const cv = $('vGauge'); hud.gauge = cv ? makeGauge(cv) : null; hud.trick = $('vTrick'); hud.score = $('vScore'); hud.stunt = $('stunt'); hud.prompt = $('prompt'); hud.tEnter = $('tEnter'); }
-  function drawGauge(v) {
-    if (!hud.gauge) return; const c = v.cfg, last = Math.max(...c.wheels.map((w) => Math.abs(w.x))) || 1, wide = Math.max(...c.wheels.map((w) => Math.abs(w.z))) || 1;
-    GW.length = 0; for (let i = 0; i < v.wh.length; i++) { const wc = v.wh[i]; GW.push({ x: wc.c.x / last, z: wc.c.z / wide, v: wc.contact ? clamp(wc.slip, 0, 1) : -1 }); }
-    hud.gauge.draw({ name: v.name, kmh: v.speed * 3.6, max: MAXKMH[v.kind], rpm: v.rpm, gear: v.vf < -1 && v.thr <= 0 ? 'R' : v.speed < 0.6 ? 'N' : v.gear, boost: v.boost, boosting: v.boosting,
-      lean: v.leanAngle, pitch: Math.asin(clamp(v.fwd.y, -1, 1)), tiltLabel: v.kind === 'bike' ? 'LEAN' : 'ROLL', wheels: GW });
+  const hud = { veh: null, spd: null, gear: null, boost: null, boostW: null, trick: null, score: null, stunt: null, prompt: null, tEnter: null, k: -1, g: '' };
+  function bindDom() { hud.veh = $('veh'); hud.spd = $('vSpd'); hud.gear = $('vGear'); hud.boost = $('vBoost'); hud.boostW = $('vBoostW'); hud.trick = $('vTrick'); hud.score = $('vScore'); hud.stunt = $('stunt'); hud.prompt = $('prompt'); hud.tEnter = $('tEnter'); }
+  // the old dial is gone: a small speed read-out sits in the corner (km/h, gear and the boost reserve)
+  function drawSpeed(v) {
+    if (!hud.spd) return;
+    const k = Math.round(v.speed * 3.6); if (k !== hud.k) { hud.k = k; hud.spd.textContent = k; }
+    const g = v.vf < -1 && v.thr <= 0 ? 'R' : v.speed < 0.6 ? 'N' : String(v.gear); if (g !== hud.g) { hud.g = g; hud.gear.textContent = g; }
+    hud.boost.style.width = Math.round(v.boost * 100) + '%'; hud.boostW.classList.toggle('on', !!v.boosting);
   }
   function trickText(v) {
     if (v.airT > 0.3) return 'Air ' + v.airT.toFixed(1) + ' s  ·  ' + Math.round(v.airMaxH) + ' m';
     if (v.trick.kind && v.trick.t > 0.3) return (v.trick.kind === 'wheelie' ? 'Wheelie ' : 'Stoppie ') + v.trick.t.toFixed(1) + ' s';
-    if (v.kind === 'truck' && v.contacts >= 2 && v.slope > 0.45) return 'Climbing ' + Math.round(v.slope * 57.3) + '°';
+    if (v.contacts >= 2 && v.slope > 0.45) return 'Climbing ' + Math.round(v.slope * 57.3) + '°';
     return '';
   }
   function showStunt(title, sub) {
@@ -630,7 +697,7 @@ export function makeVehicles(scene, ctx) {
     camFrom.copy(camera.position); enterT = 0; tgtS.copy(v.p); lookT = 5; player.yaw = -v.heading - Math.PI / 2 + 0.0; player.pitch = -0.17; v.lights = out.night > 0.35 || v.lights;
     if (v.driver) v.driver.visible = camMode === 0; if (v.rider) v.rider.visible = camMode === 0;
     audio.engineStart(v.kind); toast(({ jeep: 'Jeep — W/S drive · A/D steer · Space handbrake · Shift boost · E exit', bike: 'Dirt bike — W/S · A/D · Q wheelie · X stoppie · Space brake · Shift boost · E exit', truck: 'Monster truck — W/S · A/D (4-wheel steer) · Space handbrake · Shift boost · E exit' })[v.kind]);
-    if (hud.veh) hud.veh.classList.remove('hidden'); if (hud.prompt) hud.prompt.classList.add('hidden');
+    if (hud.veh) hud.veh.classList.remove('hidden'); if (hud.prompt) hud.prompt.classList.add('hidden'); if (typeof document !== 'undefined') document.body.classList.add('driving');
   }
   function exitSpot(v) {
     const side = [-1, 1, 2, -2];
@@ -646,7 +713,7 @@ export function makeVehicles(scene, ctx) {
     const [x, z] = exitSpot(v), yaw = player.yaw;
     out.current = null; v.occupied = false; v.idle = 0; v.lights = v.lights && out.night > 0.35; player.seated = null; player.teleport(x, z, yaw); player.pitch = 0; player.vel.set(0, 0, 0); player.keys.clear();
     player.spot.intensity = 0; camera.fov = player.fov; camera.updateProjectionMatrix(); if (v.driver) v.driver.visible = false; if (v.rider) v.rider.visible = false;
-    if (hud.veh) hud.veh.classList.add('hidden'); out.audio = null;
+    if (hud.veh) hud.veh.classList.add('hidden'); out.audio = null; if (typeof document !== 'undefined') document.body.classList.remove('driving');
   }
   function reset(v) {
     const h = v.heading; v.q.setFromAxisAngle(AXY, -h); v.p.y += 1.4 + v.cfg.hCom * 0.5; v.v.multiplyScalar(0.3); v.w.set(0, 0, 0); v.fallen = false; v.refreshBasis(); toast('Vehicle upright');
@@ -681,7 +748,7 @@ export function makeVehicles(scene, ctx) {
       // impact feedback
       if (v.impactV > 4.5 && v.sinceHit > 0.2) { v.sinceHit = 0; const k = clamp(v.impactV / 14, 0.25, 1.3); audio.crash(k); if (v === cur) { shake = Math.max(shake, k * 1.2); } for (let i = 0; i < 5; i++) dust.emit(v.p.x, v.p.y - 0.3, v.p.z, (Math.random() - 0.5) * 3, Math.random() * 1.5, (Math.random() - 0.5) * 3, 1.2, 1.2, 2, 0.4); }
       // landings and stunts
-      if (v === cur) { handleEvents(v); if (!airHint && v.airT > 0.45) { airHint = true; toast('In the air:  Q / E flip  ·  A / D roll  ·  ← → spin'); } } else v.events.length = 0;
+      if (v === cur) { handleEvents(v); } else v.events.length = 0;
       // dust & spray from the wheels
       emitDust(v, dt);
       // recover from deep water
@@ -699,7 +766,7 @@ export function makeVehicles(scene, ctx) {
       if (game) game.vehicleAudio = out.audio;
       // HUD
       hudT += dt; if (hudT > 0.05) { hudT = 0;
-        drawGauge(cur); if (hud.trick) hud.trick.textContent = trickText(cur); if (hud.score) hud.score.textContent = out.score ? 'Stunt score ' + fmt(out.score) : '';
+        drawSpeed(cur); if (hud.trick) hud.trick.textContent = trickText(cur); if (hud.score) hud.score.textContent = out.score ? 'Stunt score ' + fmt(out.score) : '';
         if (cur.up.y < 0.25 && cur.speed < 2) { recoverT += 0.05; if (recoverT > 2.0 && recoverT < 2.06) toast('Press R to flip the vehicle upright'); } else recoverT = 0; }
     } else {
       if (game) game.vehicleAudio = null; out.audio = null;

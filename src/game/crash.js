@@ -19,7 +19,7 @@ void main(){ vec2 c = gl_PointCoord - 0.5; float d = length(c) * 2.0; if (d > 1.
   #include <colorspace_fragment>
 }`;
 
-class Cloud {
+export class Cloud {
   constructor(scene, n, additive) {
     this.n = n; this.i = 0;
     this.pos = new Float32Array(n * 3); this.size = new Float32Array(n); this.col = new Float32Array(n * 4);
@@ -56,7 +56,7 @@ class Cloud {
 }
 
 // ------------------------------------------------------------------ the aeroplane (nose towards +z, up +y, 22 m fuselage like the wreck on the island)
-function buildPlane() {
+export function buildPlane() {
   const root = new THREE.Group(), bank = new THREE.Group(), tail = new THREE.Group(); root.add(bank); bank.add(tail);
   const M = (c, r, m) => new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: m });
   const paint = M(0xc9ced2, 0.5, 0.35), paintD = M(0x8f969c, 0.6, 0.4), stripe = M(0xd2501c, 0.55, 0.2), glass = M(0x0b1b26, 0.08, 0.85), black = M(0x1b1d1f, 0.8, 0.3), burnt = M(0x141211, 0.95, 0.1);

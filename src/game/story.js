@@ -277,10 +277,11 @@ export function makeStory(game, ctx) {
   function advance(to) { if (to > st.stage) { st.stage = to; S.manual = null; save(); S.dirty = true; chapterCard(to); } }
   S.advance = advance;
   function collectCompass() {
-    st.compass = true; audio.page(); game.weapons.give('pistol'); giveJournal('plane'); save();
-    say('You find a brass compass among the wreckage, and the pilot\'s pistol.', 3800, 'nar');
+    st.compass = true; audio.page(); game.weapons.give('pistol'); game.weapons.give('bandage', true); game.weapons.give('bandage', true); game.weapons.give('med', true); giveJournal('plane'); save();
+    say('You find a brass compass among the wreckage, the pilot\'s pistol and a first-aid kit.', 3800, 'nar');
     say('Its needle ignores north. It points inland, toward the temple.', 3800, 'think');
-    say('A golden marker now shows where to go. Press M for the map.', 4200, 'tip');
+    say('A golden marker now shows where to go. Press N for the map.', 4200, 'tip');
+    say('Health does not come back by itself: stand still and press B for a bandage or M for a medkit.', 4600, 'tip');
     advance(ST.TEMPLE);
   }
   function collectShard(i) {
@@ -473,7 +474,7 @@ export function makeStory(game, ctx) {
   const DIRS = ['north', 'north-east', 'east', 'south-east', 'south', 'south-west', 'west', 'north-west'];
   function hintLine(tg, d, pl) {
     const dir = DIRS[Math.round(Math.atan2(tg.x - pl.x, -(tg.z - pl.z)) / (Math.PI / 4) + 8) % 8], dd = fmtD(d), n = hintN++;
-    return [`Your goal is about ${dd} to the ${dir}. Follow the golden marker.`, `Head ${dir}. The map (M) shows the way too.`, st.compass && st.stage <= ST.SHARDS ? `The compass needle strains ${dir}. ${dd} to go.` : `${dd} to the ${dir}. Keep the marker in sight.`, `Still ${dd} out, to the ${dir}.`][n % 4];
+    return [`Your goal is about ${dd} to the ${dir}. Follow the golden marker.`, `Head ${dir}. The map (N) shows the way too.`, st.compass && st.stage <= ST.SHARDS ? `The compass needle strains ${dir}. ${dd} to go.` : `${dd} to the ${dir}. Keep the marker in sight.`, `Still ${dd} out, to the ${dir}.`][n % 4];
   }
   function guide(dt, pl, dim) {
     const quiet = !ui.subCur && !ui.subQ.length && !(ui.hold > 0) && !game.dead;
@@ -490,7 +491,7 @@ export function makeStory(game, ctx) {
       const sk = game.sky, e = sk && sk.state ? sk.state.e || 0 : 1;
       if (dim === 0 && e < -0.02 && sk.hours > 12) once('dusk', () => say('Night is coming. The forest is worse in the dark. Stay near the light.', 4400, 'think'));
       else if (dim === 0 && sk && sk.weather > 0.75) once('rain', () => say('Rain drums on the canopy. It almost drowns out the silence.', 3800, 'nar'));
-      else if (game.health && game.health.hp < game.health.max * 0.3) once('hurt', () => say('You are badly hurt. Press Z to use a medkit, or find shelter and rest.', 4200, 'warn'));
+      else if (game.health && game.health.hp < game.health.max * 0.3) once('hurt', () => say('You are badly hurt and you will not recover on your own. Stand still and press M for a medkit or B for a bandage.', 4200, 'warn'));
     }
     if (dim === 1 && st.stage >= ST.DINO && pl.alive) { dinoT += dt; if (dinoT > 40 && quiet) once('dinoSteps', () => say('The ground trembles. Something very large is moving nearby.', 4200, 'nar')); }
   }
@@ -621,7 +622,7 @@ export function makeStory(game, ctx) {
   S.reset = () => {
     try { localStorage.removeItem(KEY); } catch (e) { /* ignore */ }
     Object.assign(st, { stage: 0, compass: false, got: [0, 0, 0, 0, 0], put: [0, 0, 0, 0, 0], frag: [0, 0, 0], pages: [], cell: 0, chip: 0, tool: 0, fuel: 0, templeSeen: false, bossDead: false, repaired: false, t: 0, deaths: 0, intro: false, vars: {} });
-    save(); location.reload();
+    save(); try { localStorage.removeItem('verdant.save.story.v1'); localStorage.removeItem('verdant.sites'); } catch (e) { /* ignore */ } { const u = new URL(location.href); u.search = '?mode=story&start=new'; location.href = u.toString(); }
   };
   S.respawnSpot = () => {
     if (game.dimension === 1) return { dim: 1, x: dn.spawn ? dn.spawn.x : dn.portal.x, z: dn.spawn ? dn.spawn.z : dn.portal.z };
@@ -637,8 +638,8 @@ export function makeStory(game, ctx) {
   S.begin = () => {
     S.dirty = true; buildTargets(); ui.setObjective(objective(game.dimension || 0));
     if (!st.intro) {
-      st.intro = true; save();
       const afterCrash = () => {
+        st.intro = true; save();
         { const tg = slots.plane || planeE || startLoc; game.tele(startLoc.x, startLoc.z, 0, Math.atan2(-(tg.x - startLoc.x), -(tg.z - startLoc.z))); }
         game.sky.setHours(7.4); game.sky.setWeather(0.4); game.sky.wxT = 80;
         wake(); ui.hold = 4.4; chapterCard(0, 1400);

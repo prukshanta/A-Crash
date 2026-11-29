@@ -19,6 +19,9 @@ import { FX } from './fx.js';
 import { Player, setPlayerTime } from './player.js';
 import { Audio } from './audio.js';
 import { makeFauna } from './fauna.js';
+import { STATUS as CUSTOM_STATUS } from './custom/runtime.js';
+import { loadCustomRocks } from './custom/rocks_runtime.js';
+import { loadCustomGrass } from './custom/grass_runtime.js';
 import { makeAnimals } from './animals.js';
 import { makeDinos } from './dinos.js';
 import { buildDinoWorld } from './dino_world.js';
@@ -39,6 +42,9 @@ import { ColliderGrid } from './colliders.js';
 import { LightPool } from './lights.js';
 import { smoothstep, clamp } from './noise.js';
 import { makeCrash } from './crash.js';
+import { Settings, ROWS } from './settings.js';
+import { Saves, makeSaver } from './save.js';
+import { makeTitle } from './title.js';
 
 const params = new URLSearchParams(location.search);
 const DBG = new Set((params.get('dbg') || '').split(','));
@@ -50,23 +56,68 @@ const setProgress = (f, t) => { $('bar').style.width = (clamp(f, 0, 1) * 100).to
 // The game ships on a single Low preset (smooth on integrated graphics, phones and tablets).
 const Q = { pr: 1, shadow: 1024, range: 45, vegDensity: 0.6, grassNear: 52000, grassMid: 0, flowers: 4500, treeDist: [30, 90, 520], terrainDist: 0.7 };
 
-// ------------------------------------------------------------------ intro screen
-if (isTouch) $('keysPC').classList.add('hidden');
-let phase = 'idle', enterGame = null, selMode = 'story';
-try { const m = params.get('mode') || localStorage.getItem('verdant.mode'); if (m === 'open' || m === 'story') selMode = m; } catch (e) { /* ignore */ }
-const goLabel = () => (selMode === 'open' ? 'Explore the open world' : 'Begin the story');
-function pickMode(m) { selMode = m; document.body.dataset.mode = m; document.querySelectorAll('#modes .mode').forEach((b) => b.classList.toggle('on', b.dataset.mode === m)); if (phase === 'idle') $('go').textContent = goLabel(); else if (phase === 'ready') $('go').textContent = m === 'open' ? 'Enter the open world' : 'Enter the story'; }
-document.querySelectorAll('#modes .mode').forEach((b) => b.addEventListener('click', () => { if (phase === 'entered') return; pickMode(b.dataset.mode); }));
-pickMode(selMode);
-$('go').addEventListener('click', () => {
-  if (phase === 'idle') {
-    phase = 'loading'; $('go').disabled = true; $('go').textContent = 'Loading…';
-    document.querySelector('#intro .bar').style.opacity = 1;
-    boot().then(() => { phase = 'ready'; $('go').disabled = false; pickMode(selMode); $('status').textContent = 'Ready'; document.querySelector('#intro .bar').style.opacity = 0; if (params.has('auto')) enterGame(); })
-      .catch((e) => { console.error(e); $('status').textContent = 'Error: ' + e.message; window.__error = e.message + '\n' + (e.stack || ''); });
-  } else if (phase === 'ready') enterGame();
+// ------------------------------------------------------------------ title screen
+// A burning aeroplane falls through the dusk behind the menu: Open World / Story Mode (each asks Continue or New Game), Settings, Controls.
+Settings.migrate();
+let phase = 'idle', enterGame = null, selMode = 'story', startKind = 'new';
+try { const m = params.get('mode'); if (m === 'open' || m === 'story') selMode = m; } catch (e) { /* ignore */ }
+let titleScene = null; try { titleScene = makeTitle($('titleCv'), { touch: isTouch }); window.__title = titleScene; } catch (e) { console.warn('title scene', e); }
+const stopTitle = () => { if (titleScene) { titleScene.dispose(); titleScene = null; } };
+if (isTouch) document.querySelectorAll('.pc-only').forEach((n) => n.classList.add('hidden')); else document.querySelectorAll('.touch-only').forEach((n) => n.classList.add('hidden'));
+const PANELS = ['pMode', 'pSettings', 'pControls'];
+function showPanel(id) {
+  $('tsub').classList.toggle('hidden', !id); $('tmenu').classList.toggle('hidden', !!id); PANELS.forEach((p) => $(p).classList.toggle('hidden', p !== id));
+  document.querySelectorAll('#tmenu button').forEach((b) => b.classList.toggle('on', (b.dataset.go === 'settings' && id === 'pSettings') || (b.dataset.go === 'controls' && id === 'pControls') || (b.dataset.go === selMode && id === 'pMode')));
+}
+function openMode(m) {
+  selMode = m; document.body.dataset.mode = m; armedNew = 0;
+  const d = Saves.describe(m);
+  $('pmT').textContent = m === 'open' ? 'Open World' : 'Story Mode';
+  $('pmD').textContent = m === 'open' ? 'Roam the island and the lost world. You cannot die, every weapon is yours, and you can fly, change the time and the weather.' : 'Survive the crash, restore the light and find a way home. You can be hurt and killed, and nothing heals you but a bandage or a medkit.';
+  $('bCont').disabled = !d; $('bCont').classList.toggle('off', !d);
+  $('bContS').textContent = d ? d.lines.join('  ·  ') + '  ·  saved ' + d.when : 'No saved game yet';
+  $('bNewS').textContent = d ? 'Start again from the beginning. Replaces your saved game.' : 'Start from the beginning';
+  $('bNew').firstElementChild.textContent = 'New game'; showPanel('pMode');
+}
+let armedNew = 0;
+document.querySelectorAll('#tmenu button').forEach((b) => b.addEventListener('click', () => { if (phase !== 'idle') return; const g = b.dataset.go; if (g === 'open' || g === 'story') openMode(g); else showPanel(g === 'settings' ? 'pSettings' : 'pControls'); }));
+document.querySelectorAll('#tsub .back').forEach((b) => b.addEventListener('click', () => showPanel(null)));
+$('bCont').addEventListener('click', () => { if (!$('bCont').disabled) startLoad('continue'); });
+$('bNew').addEventListener('click', () => {
+  if (Saves.exists(selMode) && !armedNew) { armedNew = 1; $('bNew').firstElementChild.textContent = 'Click again to erase the saved game'; setTimeout(() => { if (phase === 'idle') { armedNew = 0; $('bNew').firstElementChild.textContent = 'New game'; } }, 3600); return; }
+  startLoad('new');
 });
-if (params.has('auto')) setTimeout(() => $('go').click(), 50);
+// title-screen settings (the same values the pause menu edits)
+{
+  const host = $('tsRows');
+  host.innerHTML = ROWS.map((r) => r.seg
+    ? `<div class="row"><label>${r.label}</label><div class="seg" data-k="${r.k}">${r.seg.map(([n, v]) => `<button data-v="${v}">${n}</button>`).join('')}</div></div>`
+    : `<div class="row"><label>${r.label}</label><input type="range" data-k="${r.k}" min="${r.min}" max="${r.max}" step="${r.step}"><span class="v"></span></div>`).join('');
+  const store = (k, v) => { Settings.set(k, v); if (k === 'horror') { try { localStorage.setItem('verdant.horror', String(v)); } catch (e) { /* ignore */ } } };
+  for (const r of ROWS) {
+    const cur = Settings.get(r.k, r.def);
+    if (r.seg) { const sg = host.querySelector(`.seg[data-k="${r.k}"]`), paint = (v) => sg.querySelectorAll('button').forEach((b) => b.classList.toggle('on', Math.abs(parseFloat(b.dataset.v) - v) < 0.01)); paint(cur); sg.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { const v = parseFloat(b.dataset.v); store(r.k, v); paint(v); })); }
+    else { const inp = host.querySelector(`input[data-k="${r.k}"]`), out = inp.nextElementSibling; inp.value = cur; out.textContent = r.fmt(cur); inp.addEventListener('input', () => { const v = parseFloat(inp.value); store(r.k, v); out.textContent = r.fmt(v); }); }
+  }
+}
+function startLoad(kind) {
+  if (phase !== 'idle') return;
+  startKind = kind; if (kind === 'new') Saves.clear(selMode);
+  document.body.dataset.mode = selMode; phase = 'loading';
+  $('tmenuWrap').classList.add('hidden'); $('tload').classList.remove('hidden'); $('tLoadT').textContent = (selMode === 'open' ? 'Open World' : 'Story Mode') + (kind === 'continue' ? ' · continuing' : ' · new game');
+  $('go').classList.add('hidden'); document.querySelector('#intro .bar').style.opacity = 1;
+  boot().then(() => { phase = 'ready'; $('go').classList.remove('hidden'); $('go').textContent = isTouch ? 'Tap to enter' : 'Enter the island'; $('status').textContent = isTouch ? '' : 'Press Enter or click'; document.querySelector('#intro .bar').style.opacity = 0; if (params.has('auto')) enterGame(); })
+    .catch((e) => { console.error(e); $('status').textContent = 'Error: ' + e.message; window.__error = e.message + '\n' + (e.stack || ''); });
+}
+$('go').addEventListener('click', () => { if (phase === 'ready') enterGame(); });
+addEventListener('keydown', (e) => {
+  if (phase === 'ready' && (e.code === 'Enter' || e.code === 'Space')) { e.preventDefault(); enterGame(); }
+  else if (phase === 'idle' && e.code === 'Escape') showPanel(null);
+});
+if (params.has('auto') || params.has('start')) {
+  const s0 = params.get('start'); startKind = s0 === 'new' || s0 === 'continue' ? s0 : (Saves.exists(selMode) ? 'continue' : 'new');
+  setTimeout(() => startLoad(startKind), 50);
+}
 
 // ------------------------------------------------------------------ boot
 async function boot() {
@@ -101,11 +152,13 @@ async function boot() {
   const fields = [];
   const mkField = (name, defs, data) => { const f = new LODField(scene, defs, name); f.setInstances(data); fields.push(f); return f; };
   mkField('trees', treeDefs, place.trees);
-  mkField('rocks', buildRockVariants(rockMat), place.rocks);
+  const rockField = mkField('rocks', buildRockVariants(rockMat), place.rocks);
+  loadCustomRocks(rockMat).then((defs) => { if (defs) { rockField.defs = defs; rockField.setInstances(place.rocks); } }).catch((e) => console.warn('[custom model] rocks:', e));
   mkField('bushes', buildBushVariants(foliage), place.bushes);
   mkField('ferns', buildFernVariants(foliage), place.ferns);
   mkField('logs', buildLogVariants(treeMats.wood.spruce), place.logs);
   const grass = makeGrass(scene, macro, Q);
+  loadCustomGrass().then((c) => { if (c) grass.useModel(c); }).catch((e) => console.warn('[custom model] grass:', e));
   setProgress(0.86, 'Building the cabin'); await yieldUI();
   const pool = new LightPool(scene, 4);
   const grid = new ColliderGrid(place.colliders);
@@ -127,18 +180,18 @@ async function boot() {
   const dinos = makeDinos(scene, { grid, structures, audio, camera, volcano });
   const creatures = { circles: animals.circles.concat(dinos.circles), list: animals.list.concat(dinos.list) };
   const game = { pool, grid, groundH, structures, sites, renderer, scene, camera, sky, terrain, water, world, fields, grass, place, fauna, player, audio, animals, dinos, volcano, dinoWorld, ruins, pos: player.pos, dead: false, dimension: 0, mode: selMode };
-  window.__game = game;
+  window.__game = game; game.customStatus = CUSTOM_STATUS;
   const vehicles = makeVehicles(scene, { pool, structures, grid, audio, camera, player, animals: creatures, game }); game.vehicles = vehicles;
   const ui = new UI(game); game.ui = ui;
   player.onToast = (m) => ui.toast(m);
-  const weapons = makeWeapons(scene, camera, { audio, pool, player, toast: (m) => ui.toast(m), $ }); game.weapons = weapons;
+  const weapons = makeWeapons(scene, camera, { audio, pool, player, toast: (m, ms, f) => ui.toast(m, ms, f), $ }); game.weapons = weapons;
   const wraiths = makeWraiths(game); game.wraiths = wraiths;
   const tgtCache = [];
   weapons.targets = () => { if (dimension.dim) return dinos.list; tgtCache.length = 0; for (const a of animals.list) tgtCache.push(a); for (const w of wraiths.list) tgtCache.push(w); return tgtCache; };
-  weapons.onKill = (e) => { const nm = e.cfg && e.cfg.name ? e.cfg.name : e.kind[0].toUpperCase() + e.kind.slice(1); ui.toast(nm + ' down', 1600); story.onKill(e); };
+  weapons.onKill = (e) => { const nm = e.cfg && e.cfg.name ? e.cfg.name : e.kind[0].toUpperCase() + e.kind.slice(1); const gun = weapons.S.cur && weapons.WEAPONS[weapons.S.cur]; ui.feed('You', nm + (gun ? '  ·  ' + gun.name : '')); ui.toast(nm + ' down', 1600); story.onKill(e); };
   weapons.onShot = () => { if (dimension.dim) dinos.gunshot(player.pos.x, player.pos.z); };
   const pickups = makePickups(scene, { weapons, audio, toast: (m, ms) => ui.toast(m, ms), structures, sites, ruins }); game.pickups = pickups;
-  const bag = makeInventory(game, { weapons, pickups, ui, audio, $ }); game.bag = bag;
+  const bag = makeInventory(game, { weapons, pickups, ui, audio, $ }); game.bag = bag; weapons.icon = (k) => bag.icon(k);
   const dimension = makeDimension(game); game.dim = dimension;
   const hauntZones = world.extras.filter((e) => e.kind === 'graves' || e.kind === 'hamlet' || e.kind === 'well').map((e) => ({ x: e.x, z: e.z, r: e.kind === 'graves' ? 44 : 34, w: e.kind === 'graves' ? 0.6 : 0.2, night: 1 })); game.hauntZones = hauntZones;
   const heli = makeHeli(game); game.heli = heli; game.dinoPortal = dinoWorld.portal ? dinoWorld.portal.fx : null;
@@ -155,10 +208,11 @@ async function boot() {
   const darkfx = makeDarkFX(scene);
   sky.onLightning = (k) => { audio.thunder && audio.thunder(k); };
   dimension.onSwitch = () => { game.forceTerrain = 1; for (const f of fields) f.update(player.pos.x, player.pos.z, true); weapons.touch(); };
-  game.heal = (n) => { health.hp = Math.min(health.max, health.hp + n); health.since = 0; };
-  // ---- health: wild animals hurt, health regenerates, falling asleep at the cabin after a mauling
+  // ---- health: wild animals hurt, and only a medkit (M) or a bandage (B) brings it back: nothing regenerates by itself. Mauled to death = waking up at the cabin
   const health = { hp: 100, max: 100, since: 99, inv: 0, deadT: 0, flash: 0 };
   game.health = health;
+  game.heal = (n) => { health.hp = Math.min(health.max, health.hp + n); health.since = 0; };
+  const saver = makeSaver(game, { weapons, pickups, sky, player, health, ui, dimension, getState: () => state }); game.saver = saver;
   const DEATH = { tiger: 'Mauled by a tiger', bear: 'Mauled by a bear', elephant: 'Trampled by an elephant', lava: 'You fell into the volcano', trex: 'Eaten by a Tyrannosaurus', raptor: 'Torn apart by raptors', trike: 'Gored by a Triceratops', steg: 'Struck by a Stegosaurus', wolf: 'Torn apart by wolves', wraith: 'The dark took you', blast: 'Blown up by a grenade' };
   // how hard each creature throws the player when it connects (m/s)
   const KB = { wolf: 9, tiger: 18, bear: 24, elephant: 24, trex: 32, raptor: 13, trike: 22, steg: 19, wraith: 3, blast: 16 };
@@ -188,7 +242,7 @@ async function boot() {
     $('dead').classList.add('show'); player.keys.clear(); vehicles.exit(true); heli.exit(true); audio.hurt(1.5); weapons.setTrigger(false);
   }
   function respawn() {
-    game.dead = false; health.hp = health.max; health.inv = 2; $('dead').classList.remove('show');
+    game.dead = false; health.hp = health.max; health.inv = 2; health.hinted = false; $('dead').classList.remove('show');
     const rs = story.respawnSpot();
     if (rs) { game.tele(rs.x, rs.z, rs.dim, 0); wraiths.reset(); animals.calm(); ui.say('You come to, a little way from where you fell.', 3200); weapons.onDeath(); return; }
     if (dimension.dim) { dimension.setDim(0, true); game.forceTerrain = 1; for (const f of fields) f.update(cab.x, cab.z, true); }
@@ -231,15 +285,19 @@ async function boot() {
   }
   game.applyMode = applyMode;
   function enter() {
-    phase = 'entered'; try { localStorage.setItem('verdant.mode', selMode); } catch (e) { /* ignore */ }
+    phase = 'entered'; stopTitle();
     $('intro').style.display = 'none'; $('hud').classList.remove('off'); $('touch').classList.toggle('hidden', !isTouch);
     applyMode(selMode);
+    bag.makeIcons(); weapons.touch();
     audio.start(); state = 'playing'; player.active = true; if (!isTouch) player.requestLock();
+    const sv = startKind === 'continue' ? Saves.read(selMode) : null;
     if (selMode === 'story') story.begin();
     else {
-      sky.setHours(10); sky.setWeather(0); weapons.giveAll(); if (heli.repair) heli.repair();
-      ui.toast('Open World: you cannot die. G fly · Tab bag · M map · T / [ ] time · R rain', 6000);
+      sky.setHours(10); sky.setWeather(0); if (!sv) weapons.giveAll(); if (heli.repair) heli.repair();
+      ui.toast('Open World: you cannot die. G fly · Tab bag · N map · T / [ ] time · K rain', 6000, true);
     }
+    if (sv && saver.apply(sv)) ui.toast('Saved game loaded', 2400, true);
+    saver.mode = selMode; saver.enabled = true; saver.t = 0;
     document.documentElement.style.cursor = 'none'; ui.tipsT = 0;
   }
   enterGame = enter;
@@ -252,14 +310,14 @@ async function boot() {
     $('sDist').value = renderDist; $('vDist').textContent = renderDist >= 1800 ? 'Max' : renderDist + ' m';
     $('sScale').value = userPR; $('vScale').textContent = userPR.toFixed(2) + '×';
     $('sGrass').value = grass.shared.uDensity.value; $('vGrass').textContent = Math.round(grass.shared.uDensity.value * 100) + '%';
-    seg('segSpeed', sky.paused ? 0 : Math.round(sky.speed * 60)); seg('segWeather', sky.weatherTarget < 0.3 ? 0 : sky.weatherTarget < 0.8 ? 0.55 : 1); seg('segShadow', sky.shadows === false ? 0 : 1); seg('segHud', ui.full ? 1 : 0); seg('segHorror', haunt.level);
+    seg('segSpeed', sky.paused ? 0 : Math.round(sky.speed * 60)); seg('segWeather', sky.weatherTarget < 0.3 ? 0 : sky.weatherTarget < 0.8 ? 0.55 : 1); seg('segShadow', sky.shadows === false ? 0 : 1); seg('segHud', ui.full ? 1 : 0); seg('segHorror', haunt.level); seg('segAmbient', audio.ambient ? 1 : 0);
   }
   // render distance: far terrain chunks and vegetation are dropped and the fog thickens to hide the edge
   let renderDist = 1800;
-  try { const d = parseFloat(localStorage.getItem('verdant.dist')); if (d >= 350 && d <= 1800) renderDist = d; } catch (e) { /* ignore */ }
+  { const d = Settings.get('dist', 1800); if (d >= 350 && d <= 1800) renderDist = d; }
   function setDist(R) {
     renderDist = R; terrain.setFar(R); for (const f of fields) f.setMaxDist(R); sky.rdFog = R >= 1800 ? 1 : Math.pow(1800 / R, 1.5); game.forceTerrain = 1;
-    try { localStorage.setItem('verdant.dist', String(R)); } catch (e) { /* ignore */ }
+    Settings.set('dist', R);
   }
   game.setDist = setDist; if (renderDist < 1800) setDist(renderDist);
   function seg(id, v) { document.querySelectorAll('#' + id + ' button').forEach((b) => b.classList.toggle('on', Math.abs(parseFloat(b.dataset.v) - v) < 0.01)); }
@@ -268,7 +326,7 @@ async function boot() {
     if (state !== 'playing') return;
     state = 'paused'; player.active = false; player.keys.clear(); document.documentElement.style.cursor = '';
     if (document.pointerLockElement) document.exitPointerLock();
-    syncMenu(); $('menu').classList.remove('hidden'); audio.suspend(true);
+    syncMenu(); $('menu').classList.remove('hidden'); audio.suspend(true); saver.save();
   }
   function resume() {
     if (state === 'playing') return;
@@ -302,21 +360,22 @@ async function boot() {
     if (!$('shot').classList.contains('hidden')) { if (k === 'Escape' || k === 'KeyP') closeShot(); return; }
     if (k === 'Escape') { if (state === 'playing') pause(); else if (state === 'paused') resume(); else if (state === 'map') resume(); return; }
     if (k === 'Tab') { e.preventDefault(); if (state === 'playing') openBag(); else if (state === 'map' && bag.shown) resume(); return; }
-    if (state === 'map') { if (bag.shown) { if (k.startsWith('Digit')) { weapons.key(k, game); bag.render(); } return; } if (k === 'KeyM' || k === 'KeyJ') resume(); return; }
+    if (state === 'map') { if (bag.shown) { if (k.startsWith('Digit')) { weapons.key(k, game); bag.render(); } return; } if (k === 'KeyN' || k === 'KeyJ') resume(); return; }
     if (state === 'paused') return;
     if (state !== 'playing') return;
-    if (!game.dead) weapons.key(k, game);
-    if (k === 'KeyM') openMap();
+    if (!game.dead && !(player.seated && k === 'KeyR')) weapons.key(k, game);
+    if (k === 'KeyN') openMap();
     else if (k === 'KeyT' && game.mode === 'open') { sky.paused = !sky.paused; ui.toast(sky.paused ? 'Time frozen' : 'Time flowing'); }
     else if (k === 'BracketLeft' && game.mode === 'open') { sky.setHours(sky.hours - 1); ui.toast('Time ' + fmtH(sky.hours)); }
     else if (k === 'BracketRight' && game.mode === 'open') { sky.setHours(sky.hours + 1); ui.toast('Time ' + fmtH(sky.hours)); }
-    else if (k === 'KeyR' && !player.seated && game.mode === 'open') { sky.setWeather(sky.weatherTarget < 0.5 ? 1 : 0); ui.toast(sky.weatherTarget > 0.5 ? 'Rain rolling in…' : 'Skies clearing…'); }
+    else if (k === 'KeyK' && !player.seated && game.mode === 'open') { sky.setWeather(sky.weatherTarget < 0.5 ? 1 : 0); ui.toast(sky.weatherTarget > 0.5 ? 'Rain rolling in…' : 'Skies clearing…'); }
     else if (k === 'KeyH') hideHUD();
     else if (k === 'KeyP') photo();
     else if (k === 'KeyJ' && game.mode === 'story') openJournal();
     else if (k === 'KeyY' && game.mode === 'story') story.cycle();
   });
   document.addEventListener('visibilitychange', () => { if (document.hidden) pause(); });
+  addEventListener('pagehide', () => saver.save());
   // firing: left mouse (pointer locked) or the on-screen FIRE button
   addEventListener('mousedown', (e) => {
     if (state !== 'playing' || isTouch) return;
@@ -328,25 +387,41 @@ async function boot() {
   canvas.addEventListener('contextmenu', (e) => { if (state === 'playing') e.preventDefault(); });
   { const tf = $('tFire'); tf.addEventListener('pointerdown', (e) => { e.preventDefault(); weapons.setTrigger(true); }); for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) tf.addEventListener(ev, () => weapons.setTrigger(false)); }
 
+  // touch / click shortcuts on the HUD: weapon cards, medkit and bandage chips, the bag button
+  $('slots').addEventListener('click', (e) => { const i = [...$('slots').children].indexOf(e.target.closest('i')); if (i >= 0 && state === 'playing' && !game.dead) weapons.key('Digit' + (i + 1), game); });
+  $('supM').addEventListener('click', () => { if (state === 'playing' && !game.dead) weapons.key('KeyM', game); });
+  $('supB').addEventListener('click', () => { if (state === 'playing' && !game.dead) weapons.key('KeyB', game); });
+  $('tBag').addEventListener('click', () => { if (state === 'playing') openBag(); });
+
   // menu wiring
   const on = (id, fn) => $(id).addEventListener('input', (e) => fn(parseFloat(e.target.value)));
   on('sTime', (v) => { sky.setHours(v); $('vTime').textContent = fmtH(v); });
-  on('sSens', (v) => { player.sens = v; $('vSens').textContent = v.toFixed(2); });
-  on('sFov', (v) => { player.baseFov = v; $('vFov').textContent = Math.round(v) + '°'; });
-  on('sVol', (v) => { audio.setVolume(v); $('vVol').textContent = Math.round(v * 100) + '%'; });
+  on('sSens', (v) => { Settings.set('sens', v); player.sens = v; $('vSens').textContent = v.toFixed(2); });
+  on('sFov', (v) => { Settings.set('fov', v); player.baseFov = v; $('vFov').textContent = Math.round(v) + '°'; });
+  on('sVol', (v) => { Settings.set('vol', v); audio.setVolume(v); $('vVol').textContent = Math.round(v * 100) + '%'; });
   on('sDist', (v) => { setDist(v); $('vDist').textContent = v >= 1800 ? 'Max' : v + ' m'; });
-  on('sScale', (v) => { userPR = v; applyPR(); $('vScale').textContent = v.toFixed(2) + '×'; });
-  on('sGrass', (v) => { grass.shared.uDensity.value = v; $('vGrass').textContent = Math.round(v * 100) + '%'; });
+  on('sScale', (v) => { Settings.set('scale', v); userPR = v; applyPR(); $('vScale').textContent = v.toFixed(2) + '×'; });
+  on('sGrass', (v) => { Settings.set('grass', v); grass.shared.uDensity.value = v; $('vGrass').textContent = Math.round(v * 100) + '%'; });
   const segOn = (id, fn) => document.querySelectorAll('#' + id + ' button').forEach((b) => b.addEventListener('click', () => { fn(parseFloat(b.dataset.v)); seg(id, parseFloat(b.dataset.v)); }));
   segOn('segSpeed', (v) => { sky.paused = v === 0; if (v) sky.speed = v / 60; });
   segOn('segWeather', (v) => { sky.setWeather(v); });
-  segOn('segShadow', (v) => { sky.shadows = v === 1; });
-  segOn('segHud', (v) => { ui.setFull(v === 1); try { localStorage.setItem('verdant.hud', v === 1 ? 'full' : 'min'); } catch (e) { /* ignore */ } });
-  try { if (localStorage.getItem('verdant.hud') === 'full') ui.setFull(true); } catch (e) { /* ignore */ }
-  $('bResume').addEventListener('click', resume);
+  segOn('segShadow', (v) => { Settings.set('shadow', v); sky.shadows = v === 1; });
+  segOn('segHud', (v) => { ui.setFull(v === 1); Settings.set('hud', v); });
+  segOn('segAmbient', (v) => { Settings.set('ambient', v); audio.setAmbient(v === 1); ui.toast(v ? 'Ambient music on' : 'Ambient music off'); });
+  audio.setAmbient(Settings.get('ambient', 0) === 1);
+  ui.setFull(Settings.get('hud', 1) === 1);
+  // settings the player picked earlier (title screen or pause menu)
+  if (Settings.has('vol')) audio.setVolume(Settings.get('vol'));
+  if (Settings.has('sens')) player.sens = Settings.get('sens');
+  if (Settings.has('fov')) player.baseFov = Settings.get('fov');
+  if (Settings.has('scale')) { userPR = Settings.get('scale'); applyPR(); }
+  if (Settings.has('grass')) grass.shared.uDensity.value = Settings.get('grass');
+  if (Settings.has('shadow')) sky.shadows = Settings.get('shadow') === 1;
+  if (Settings.has('horror')) haunt.setLevel(Settings.get('horror'));
+  $('bResume').addEventListener('click', resume); $('bResumeTop').addEventListener('click', resume);
   $('bBag').addEventListener('click', () => { resume(); setTimeout(openBag, 30); });
-  { let armedM = 0; $('bMode').addEventListener('click', (e) => { if (!armedM) { armedM = 1; e.target.textContent = 'Click again to confirm'; setTimeout(() => { armedM = 0; e.target.textContent = 'Switch mode'; }, 3500); } else { try { localStorage.setItem('verdant.mode', game.mode === 'open' ? 'story' : 'open'); } catch (er) { /* ignore */ } const u = new URL(location.href); u.searchParams.delete('mode'); location.href = u.toString(); } }); }
-  segOn('segHorror', (v) => { haunt.setLevel(v); ui.toast(v ? 'Horror events: ' + (v < 1 ? 'mild' : 'full') : 'Horror events off'); });
+  $('bMode').addEventListener('click', () => { saver.save(); const u = new URL(location.href); u.search = ''; location.href = u.toString(); });
+  segOn('segHorror', (v) => { Settings.set('horror', v); haunt.setLevel(v); ui.toast(v ? 'Horror events: ' + (v < 1 ? 'mild' : 'full') : 'Horror events off'); });
   $('bJournal').addEventListener('click', () => { resume(); setTimeout(openJournal, 30); });
   { let armed = 0; $('bStory').addEventListener('click', (e) => { if (!armed) { armed = 1; e.target.textContent = 'Click again to confirm'; setTimeout(() => { armed = 0; e.target.textContent = 'Restart story'; }, 3500); } else { armed = 0; e.target.textContent = 'Restart story'; story.reset(); resume(); ui.toast('Story restarted'); } }); }
   $('quest').addEventListener('click', () => { if (state === 'playing' && game.mode === 'story') openJournal(); });
@@ -431,10 +506,10 @@ async function boot() {
           else if (lv) { health.hp = 0; health.flash = 1; audio.sizzle(); die('lava'); }
           else if (volcano.onRiver(sp.x, sp.z, fy)) { health.hp = Math.max(0, health.hp - 55 * sdt); health.since = 0; health.flash = Math.max(health.flash, 0.7); if (U.uTime.value - (game.sizT || 0) > 0.9) { game.sizT = U.uTime.value; audio.sizzle(); ui.toast('Lava! Get off the lava flow!', 1200); } if (health.hp <= 0) die('lava'); } } }
       health.inv = Math.max(0, health.inv - sdt); health.since += sdt;
-      if (!game.dead && health.hp < health.max && health.since > 8) health.hp = Math.min(health.max, health.hp + 5 * sdt);
       health.flash = Math.max(0, health.flash - sdt * 1.8);
       $('hurt').style.opacity = clamp(health.flash * 0.9 + (health.hp < 35 ? (35 - health.hp) / 35 * 0.45 : 0), 0, 1);
-      const hpEl = $('hp'); hpEl.classList.toggle('show', health.hp < health.max - 0.5 || health.since < 2.5); $('hpBar').style.width = (health.hp / health.max * 100).toFixed(1) + '%';
+      { const f = health.hp / health.max, hpEl = $('hp'); hpEl.classList.toggle('low', f < 0.3); hpEl.classList.toggle('hurt', health.flash > 0.3); $('hpBar').style.width = (f * 100).toFixed(1) + '%'; const n = Math.ceil(health.hp); if (n !== health.shown) { health.shown = n; $('hpNum').textContent = n; }
+        if (game.mode === 'story' && !health.hinted && f < 0.6 && !game.dead) { health.hinted = true; ui.toast('Health does not come back by itself. Stand still and press B for a bandage or M for a medkit.', 5200, true); } }
       if (game.dead) { health.deadT += dt; if (health.deadT > 3.6) respawn(); }
     }
     $('rainfx').style.opacity = indoors ? 0 : clamp((wth - 0.5) * 1.4, 0, 0.6);
@@ -446,7 +521,8 @@ async function boot() {
     }
     ui.update(dt, {});
     waypoint.update(dt, t, state === 'playing' && !game.dead && game.mode === 'story');
-    weapons.update(dt, t, { active: state === 'playing' && !player.seated && !game.dead, speed: player.speed, game, vehicleHud: !!player.seated });
+    weapons.update(dt, t, { active: state === 'playing' && !player.seated && !game.dead, speed: player.speed, moving: state === 'playing' && player.moveInput(), game, vehicleHud: !!player.seated });
+    saver.tick(dt);
     if (isTouch) $('tFire').classList.toggle('hidden', !(state === 'playing' && !player.seated && weapons.has()));
     if (game.skipRender) return;
     { const sh = sky.sun.shadow, fast = player.seated || player.speed > 7 || force; shadowTick++; renderer.shadowMap.needsUpdate = !sh.map || fast || DBG.has('noshthr') || (shadowTick & 1) === 0; }

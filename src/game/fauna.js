@@ -5,6 +5,8 @@ import { FX } from './fx.js';
 import { groundH } from './world.js';
 import { mulberry32, clamp } from './noise.js';
 import { makeButterflies } from './butterflies.js';
+import { BIRDS } from './custom/birds.js';
+import { pickFile, loadConfigured, fitModel, bakeParts, setStatus, kit } from './custom/runtime.js';
 
 // ---------------------------------------------------------------- rain
 function makeRain(scene, n = 5500) {
@@ -90,30 +92,86 @@ void main(){ vec2 c = gl_PointCoord - 0.5; float d = length(c) * 2.0; if (d > 1.
 }
 
 // ---------------------------------------------------------------- birds
-function makeBirds(scene, n = 16) {
-  const geo = new THREE.BufferGeometry();
-  const v = [
+// Two flocks (over world / dinosaur world), each configured in custom/birds.js. Built-in shapes are one tiny InstancedMesh; a custom model is baked into
+// one InstancedMesh per material. Wings flap in the vertex shader (aFlap per bird): a vertex moves up by |x| * aFlap.
+// All shapes use the same frame: nose toward -z, wings along x, y up.
+export function birdGeometry(kind) {
+  const v = kind === 'pterosaur' ? [
+    0, 0, -0.62, -0.06, 0, 0.1, 0.06, 0, 0.1,                         // body + long head
+    0, 0.06, -0.78, -0.03, 0, -0.5, 0.03, 0, -0.5,                   // head crest
+    -0.04, 0, -0.1, -0.7, 0, 0.0, -0.95, 0.02, 0.5, -0.04, 0, 0.2, -0.95, 0.02, 0.5, -0.2, 0, 0.34,  // left wing: leading arm and swept membrane
+    0.04, 0, -0.1, 0.95, 0.02, 0.5, 0.7, 0, 0.0, 0.04, 0, 0.2, 0.2, 0, 0.34, 0.95, 0.02, 0.5,      // right wing
+    0, 0, 0.1, -0.06, 0, 0.42, 0.06, 0, 0.42,                         // short tail
+  ] : [
     0, 0, -0.45, -0.07, 0, 0.12, 0.07, 0, 0.12,                       // body
     -0.05, 0, -0.1, -1.0, 0, 0.05, -0.12, 0, 0.3, 0.05, 0, -0.1, 0.12, 0, 0.3, 1.0, 0, 0.05, // wings (L: 3, R: 3)
     0, 0, 0.1, -0.12, 0, 0.5, 0.12, 0, 0.5,                           // tail
   ];
-  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(v), 3));
-  geo.computeVertexNormals();
-  const flap = new Float32Array(n); geo.setAttribute('aFlap', new THREE.InstancedBufferAttribute(flap, 1));
-  const mat = new THREE.MeshBasicMaterial({ color: 0x15171a, side: THREE.DoubleSide });
-  mat.onBeforeCompile = (sh) => {
-    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute float aFlap;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\n transformed.y += abs(position.x) * aFlap;');
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(v), 3)); geo.computeVertexNormals();
+  return geo;
+}
+function flapify(mat) {
+  const prev = mat.onBeforeCompile;
+  mat.onBeforeCompile = (sh, r) => {
+    if (prev) prev(sh, r);
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute float aFlap;').replace('#include <begin_vertex>', '#include <begin_vertex>\n transformed.y += abs(position.x) * aFlap;');
   };
-  const mesh = new THREE.InstancedMesh(geo, mat, n); mesh.frustumCulled = false; scene.add(mesh);
-  const R = mulberry32(4), st = [];
-  for (let i = 0; i < n; i++) st.push({ cx: 0, cz: 0, r: 60 + R() * 140, a: R() * 6.28, w: (R() < 0.5 ? -1 : 1) * (9 + R() * 4), alt: 40 + R() * 70, ph: R() * 50, init: false, size: 0.8 + R() * 0.6 });
-  const d = new THREE.Object3D();
+  mat.customProgramCacheKey = () => 'bird-flap-' + mat.type;
+  return mat;
+}
+
+function makeFlock(scene, cfg, id) {
+  const n = Math.max(0, cfg.count | 0), flap = new Float32Array(n), R = mulberry32(id === 'dino' ? 9 : 4), st = [];
+  let meshes = [], unit = 1;                                      // unit: instance scale multiplier of the current shape
+  const d = new THREE.Object3D(), [alt0, alt1] = cfg.altitude, [r0, r1] = cfg.radius, [sp0, sp1] = cfg.speed, [sz0, sz1] = cfg.sizeVar;
+  for (let i = 0; i < n; i++) st.push({ cx: 0, cz: 0, r: r0 + R() * (r1 - r0), a: R() * 6.28, w: (R() < 0.5 ? -1 : 1) * (sp0 + R() * (sp1 - sp0)), alt: alt0 + R() * (alt1 - alt0), ph: R() * 50, init: false, size: sz0 + R() * (sz1 - sz0), part: i });
+  const clear = () => { for (const m of meshes) { scene.remove(m); m.geometry.dispose(); } meshes = []; };
+  const add = (geo, mat, part) => {
+    geo.setAttribute('aFlap', new THREE.InstancedBufferAttribute(flap, 1));
+    const m = new THREE.InstancedMesh(geo, mat, n); m.frustumCulled = false; m.userData.part = part; scene.add(m); meshes.push(m); return m;
+  };
+  function builtIn() {
+    clear(); unit = cfg.scale || 1;
+    add(birdGeometry(cfg.shape), flapify(new THREE.MeshBasicMaterial({ color: cfg.color, side: THREE.DoubleSide })), 0);
+    setStatus('birds.' + id, { state: 'builtin' });
+  }
+  /** a custom model: bake the file's meshes (each fitted to the same bird frame) into instanced meshes */
+  async function custom() {
+    const files = cfg.files && cfg.files.length ? cfg.files : [cfg.file];
+    const variants = [];
+    try {
+      if (typeof cfg.build === 'function') {
+        const g = cfg.build(kit); if (!g || !g.isObject3D) throw new Error('build() must return a THREE.Group');
+        const holder = new THREE.Group(); holder.add(g); variants.push({ parts: bakeParts(holder), size: new THREE.Box3().setFromObject(holder).getSize(new THREE.Vector3()), label: 'build()' });
+      } else for (const f of files) {
+        const gltf = await loadConfigured('birds.' + id, f); if (!gltf) return;
+        const { tpl, body } = fitModel(gltf, { ...cfg, file: f, fit: 'length', size: cfg.size, scale: 1, offset: [0, 0, 0] }, { length: 1, height: 0.3 });
+        variants.push({ parts: bakeParts(body.root), size: tpl.size, label: f });
+      }
+    } catch (e) { setStatus('birds.' + id, { state: 'fallback', file: files[0], reason: (e && e.message) || String(e) }); return; }
+    if (!variants.length || !variants.some((v) => v.parts.length)) { setStatus('birds.' + id, { state: 'fallback', file: files[0], reason: 'the model has no meshes' }); return; }
+    clear(); unit = cfg.scale || 1;
+    const rot = new THREE.Matrix4().makeRotationY(Math.PI / 2 + THREE.MathUtils.degToRad(cfg.build ? (cfg.yaw || 0) : 0));   // +x forward  ->  -z forward (the flock's frame)
+    variants.forEach((v, vi) => {
+      for (const p of v.parts) {
+        p.geo.translate(0, -v.size.y / 2, 0); p.geo.applyMatrix4(rot);                      // centre vertically; face -z
+        const mat = Array.isArray(p.mat) ? p.mat.map((m) => flapify(m.clone())) : flapify(p.mat.clone()); if (!Array.isArray(mat)) mat.side = THREE.DoubleSide;
+        add(p.geo, mat, vi);
+      }
+    });
+    st.forEach((b) => { b.part = variants.length > 1 ? (b.part % variants.length) : 0; });
+    cfg._nv = variants.length;
+    setStatus('birds.' + id, { state: 'using', file: variants.map((v) => v.label).join(', ') });
+  }
+  builtIn();
+  if (typeof cfg.build === 'function' || cfg.file || (cfg.files && cfg.files.length)) custom();
   return {
-    mesh,
+    id, get meshes() { return meshes; },
     update(t, dt, pp, vis) {
-      mesh.visible = vis > 0.02;
-      if (!mesh.visible) return;
+      const show = vis > 0.02 && n > 0; for (const m of meshes) m.visible = show;
+      if (!show) return;
+      const nv = cfg._nv || 1;
       for (let i = 0; i < n; i++) {
         const b = st[i];
         if (!b.init || Math.hypot(b.cx - pp.x, b.cz - pp.z) > 420) { const a = R() * 6.28, r = R() * 240; b.cx = pp.x + Math.cos(a) * r; b.cz = pp.z + Math.sin(a) * r; b.init = true; }
@@ -123,19 +181,20 @@ function makeBirds(scene, n = 16) {
         const dir = Math.sign(b.w);
         d.position.set(x, y, z);
         d.rotation.set(0, dir > 0 ? Math.PI - b.a : -b.a, -dir * 0.28, 'YXZ');
-        d.scale.setScalar(b.size * vis); d.updateMatrix(); mesh.setMatrixAt(i, d.matrix);
-        const glide = 0.5 + 0.5 * Math.sin(t * 0.45 + b.ph * 3);
-        flap[i] = (glide > 0.55 ? 0.1 : Math.sin(t * 9 + b.ph) * 0.9);
+        d.scale.setScalar(b.size * unit * vis); d.updateMatrix();
+        for (const m of meshes) { if (nv > 1 && m.userData.part !== b.part) { d.scale.setScalar(0); d.updateMatrix(); m.setMatrixAt(i, d.matrix); d.scale.setScalar(b.size * unit * vis); d.updateMatrix(); } else m.setMatrixAt(i, d.matrix); }
+        const glide = 0.5 + 0.5 * Math.sin(t * 0.05 * cfg.flapRate + b.ph * 3);
+        flap[i] = !cfg.flap ? 0 : (glide > 1 - cfg.glide * 0.9 ? 0.1 : Math.sin(t * cfg.flapRate + b.ph) * 0.9);
       }
-      mesh.instanceMatrix.needsUpdate = true; geo.attributes.aFlap.needsUpdate = true;
+      for (const m of meshes) { m.instanceMatrix.needsUpdate = true; m.geometry.attributes.aFlap.needsUpdate = true; }
     },
   };
 }
 
 export function makeFauna(scene) {
-  const rain = makeRain(scene), fire = makeFireflies(scene), fly = makeButterflies(scene, 40), birds = makeBirds(scene);
+  const rain = makeRain(scene), fire = makeFireflies(scene), fly = makeButterflies(scene, 40), birds = makeFlock(scene, BIRDS.world, 'world'), birdsDino = makeFlock(scene, BIRDS.dino, 'dino');
   return {
-    rain, fire, fly, birds,
+    rain, fire, fly, birds, birdsDino,
     update(t, dt, camera, s) {
       // s: {day, night, weather, indoors}
       rain.material.uniforms.uCam.value.copy(camera.position);
@@ -145,7 +204,8 @@ export function makeFauna(scene) {
       fire.visible = fire.material.uniforms.uNight.value > 0.02;
       const dayv = s.day * (1 - clamp(s.weather * 1.4, 0, 1));
       fly.update(t, dt, camera.position, dayv > 0.2 && !s.indoors ? clamp((dayv - 0.2) * 2, 0, 1) : 0, s.speed || 0);
-      birds.update(t, dt, camera.position, dayv > 0.1 ? 1 : 0);
+      const inDino = camera.position.x > 0, fly2 = dayv > 0.1 ? 1 : 0;           // the dinosaur world lies on the +x side of the map
+      birds.update(t, dt, camera.position, inDino ? 0 : fly2); birdsDino.update(t, dt, camera.position, inDino ? fly2 : 0);
     },
   };
 }

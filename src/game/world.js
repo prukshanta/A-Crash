@@ -183,14 +183,45 @@ export function normalAt(x, z, s = 1.2, out = [0, 1, 0]) {
   return out;
 }
 
+/** true if (x,z) is inside the lake's own basin (see buildLakeMasks) */
+export function inLakeBasin(lk, x, z) {
+  const m = lk.mask; if (!m) return true;
+  const i = Math.round((x + HALF) / CELL) - m.i0, j = Math.round((z + HALF) / CELL) - m.j0;
+  return i >= 0 && j >= 0 && i < m.nx && j < m.nz && m.data[j * m.nx + i] === 1;
+}
+
 // returns water surface height at x,z or -Infinity if dry
 export function waterSurface(x, z) {
   const g = groundH(x, z);
   for (const lk of world.lakes) {
     const d = Math.hypot(x - lk.x, z - lk.z);
-    if (d < lk.R * 1.7 && g < lk.L) return lk.L;
+    if (d < lk.R * 1.7 && g < lk.L && inLakeBasin(lk, x, z)) return lk.L;
   }
   return g < SEA ? SEA : -Infinity;
+}
+
+/**
+ * Which cells really hold a lake's water: the ground below the lake level that is connected to the middle of the lake.
+ * Pits that only dip below the level (the flattened yard of the crashed plane, the tar pits ...) are not part of the lake and stay dry,
+ * instead of showing a patch of water that nothing feeds. Used by waterSurface(), the water shader and the map.
+ */
+function buildLakeMasks(hm) {
+  for (const lk of world.lakes) {
+    const Rw = lk.R * 1.7, rc = Math.ceil(Rw / CELL) + 2, ci = Math.round((lk.x + HALF) / CELL), cj = Math.round((lk.z + HALF) / CELL);
+    const i0 = Math.max(0, ci - rc), j0 = Math.max(0, cj - rc), i1 = Math.min(W - 1, ci + rc), j1 = Math.min(W - 1, cj + rc), nx = i1 - i0 + 1, nz = j1 - j0 + 1;
+    const below = (i, j) => i >= i0 && j >= j0 && i <= i1 && j <= j1 && hm[j * W + i] < lk.L && Math.hypot(i * CELL - HALF - lk.x, j * CELL - HALF - lk.z) < Rw;
+    const wet = new Uint8Array(nx * nz), stack = [];
+    let si = ci, sj = cj;                                           // start at the middle of the lake (or the nearest wet cell to it)
+    if (!below(si, sj)) { let bd = 1e9; for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) if (below(i, j)) { const d = (i - ci) * (i - ci) + (j - cj) * (j - cj); if (d < bd) { bd = d; si = i; sj = j; } } }
+    if (below(si, sj)) { wet[(sj - j0) * nx + (si - i0)] = 1; stack.push(si, sj); }
+    while (stack.length) {
+      const j = stack.pop(), i = stack.pop();
+      for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) { const a = i + di, b = j + dj, k = (b - j0) * nx + (a - i0); if ((di || dj) && below(a, b) && !wet[k]) { wet[k] = 1; stack.push(a, b); } }
+    }
+    const data = new Uint8Array(nx * nz);                           // one cell of margin so the shoreline between two cells is never cut off
+    for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++) if (wet[j * nx + i]) for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) { const a = i + di, b = j + dj; if (a >= 0 && b >= 0 && a < nx && b < nz) data[b * nx + a] = 1; }
+    lk.mask = { i0, j0, nx, nz, data };
+  }
 }
 
 // ------------------------------------------------------------------ generation
@@ -444,6 +475,7 @@ export async function generateWorld(progress = () => { }) {
     for (const cfg of DINO_X) put(cfg, world.planD[cfg.k], 1, world.dino.portal);
     world.extraZones = world.extras.map((e) => ({ x: e.x, z: e.z, r: e.R, flat: e.R * 0.7 }));
   }
+  buildLakeMasks(hm);
 
   world.clearZones = world.clearZones.concat([
     { x: cabin.x, z: cabin.z, r: 15, flat: 12 },
@@ -515,7 +547,7 @@ export async function generateWorld(progress = () => { }) {
       const fl = fbm(x * 0.013 + 9, z * 0.013 + 3, 3, 95);
       let A = smoothstep(0.55, 0.72, fl) * G * (1 - F);
       let bed = 0;
-      for (const lk of world.lakes) if (h < lk.L + 0.35 && Math.hypot(x - lk.x, z - lk.z) < lk.R * 1.7) { F = 0; G = 0; A = 0; bed = Math.max(bed, clamp((lk.L + 0.35 - h) / 0.9, 0, 1)); }
+      for (const lk of world.lakes) if (h < lk.L + 0.35 && Math.hypot(x - lk.x, z - lk.z) < lk.R * 1.7 && inLakeBasin(lk, x, z)) { F = 0; G = 0; A = 0; bed = Math.max(bed, clamp((lk.L + 0.35 - h) / 0.9, 0, 1)); }
       ctrl[idx * 4] = F * 255; ctrl[idx * 4 + 1] = G * 255; ctrl[idx * 4 + 2] = bed * 230; ctrl[idx * 4 + 3] = A * 255;
     }
     if (j % 64 === 0) { progress(0.55 + 0.2 * j / W, 'Painting biomes'); await yieldUI(); }

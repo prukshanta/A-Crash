@@ -1,7 +1,7 @@
 // Ocean + lake water: analytic shading, depth from the heightmap (shoreline foam, transparency), no extra render pass.
 import * as THREE from 'three';
 import { U, GLSL_NOISE, GLSL_WORLD, GLSL_SKY } from './shaderlib.js';
-import { world } from './world.js';
+import { world, HALF, CELL } from './world.js';
 
 const VS = /* glsl */`
 #include <fog_pars_vertex>
@@ -14,11 +14,13 @@ void main(){
   #include <fog_vertex>
 }`;
 const FS = /* glsl */`
+const float HALFW = ${HALF.toFixed(1)}; const float CELLW = ${CELL.toFixed(1)};
 #include <fog_pars_fragment>
 varying vec3 vWPos;
 uniform sampler2D uNormalMap;
 uniform float uTime, uLevel, uWaveAmp, uAbsorb, uFoam;
 uniform vec3 uBounds;
+uniform sampler2D uMask; uniform vec4 uMaskI;   // lake basin mask: (first cell x, first cell z, cells x, cells z); zero size = no mask (the ocean)
 uniform vec3 uZen, uHor, uDeep, uShallow, uLightDir, uLightCol, uAmbient;
 ${GLSL_NOISE}
 ${GLSL_WORLD}
@@ -28,6 +30,10 @@ void main(){
   float terr = groundHeight(xz);
   float depth = uLevel - terr;
   if (depth < -0.03 || length(xz - uBounds.xy) > uBounds.z) discard;
+  if (uMaskI.z > 0.0) {      // only the basin that is connected to the lake holds water; a pit that merely dips below the level stays dry
+    vec2 mc = floor((xz + HALFW) / CELLW + 0.5) - uMaskI.xy;
+    if (mc.x < 0.0 || mc.y < 0.0 || mc.x >= uMaskI.z || mc.y >= uMaskI.w || texture2D(uMask, (mc + 0.5) / uMaskI.zw).r < 0.5) discard;
+  }
   vec3 toCam = cameraPosition - vWPos;
   float dist = length(toCam);
   vec3 V = toCam / dist;
@@ -72,6 +78,11 @@ void main(){
   #include <colorspace_fragment>
 }`;
 
+const NOMASK = new THREE.DataTexture(new Uint8Array([255]), 1, 1, THREE.RedFormat, THREE.UnsignedByteType); NOMASK.needsUpdate = true;
+function maskTexture(m) {
+  const t = new THREE.DataTexture(m.data.map((v) => (v ? 255 : 0)), m.nx, m.nz, THREE.RedFormat, THREE.UnsignedByteType);
+  t.magFilter = t.minFilter = THREE.NearestFilter; t.generateMipmaps = false; t.unpackAlignment = 1; t.needsUpdate = true; return t;
+}
 export function makeWater(scene, normalMap) {
   const group = new THREE.Group(); scene.add(group);
   const mats = [];
@@ -79,7 +90,7 @@ export function makeWater(scene, normalMap) {
     const mat = new THREE.ShaderMaterial({
       vertexShader: VS, fragmentShader: FS, transparent: true, depthWrite: false, fog: true,
       uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, {
-        uNormalMap: { value: normalMap }, uLevel: { value: level }, uWaveAmp: { value: opts.amp }, uBounds: { value: new THREE.Vector3(opts.cx || 0, opts.cz || 0, opts.r || 1e9) }, uAbsorb: { value: opts.absorb }, uFoam: { value: opts.foam },
+        uNormalMap: { value: normalMap }, uMask: { value: opts.maskTex || NOMASK }, uMaskI: { value: opts.maskI || new THREE.Vector4(0, 0, 0, 0) }, uLevel: { value: level }, uWaveAmp: { value: opts.amp }, uBounds: { value: new THREE.Vector3(opts.cx || 0, opts.cz || 0, opts.r || 1e9) }, uAbsorb: { value: opts.absorb }, uFoam: { value: opts.foam },
         uZen: { value: new THREE.Vector3() }, uHor: { value: new THREE.Vector3() },
         uDeep: { value: new THREE.Vector3(...opts.deep) }, uShallow: { value: new THREE.Vector3(...opts.shallow) },
       }]),
@@ -96,7 +107,7 @@ export function makeWater(scene, normalMap) {
   };
   const ocean = mk(0, 16000, { amp: 0.42, absorb: 0.32, foam: 1.0, deep: [0.012, 0.075, 0.115], shallow: [0.05, 0.26, 0.23] });
   const lakes = world.lakes.map((lk) => {
-    const m = mk(lk.L, lk.R * 3.6, { amp: 0.2, absorb: 0.55, foam: 0.35, deep: [0.02, 0.09, 0.09], shallow: [0.07, 0.24, 0.17], cx: lk.x, cz: lk.z, r: lk.R * 1.65 });
+    const m = mk(lk.L, lk.R * 3.6, { amp: 0.2, absorb: 0.55, foam: 0.35, deep: [0.02, 0.09, 0.09], shallow: [0.07, 0.24, 0.17], cx: lk.x, cz: lk.z, r: lk.R * 1.65, maskTex: lk.mask ? maskTexture(lk.mask) : null, maskI: lk.mask ? new THREE.Vector4(lk.mask.i0, lk.mask.j0, lk.mask.nx, lk.mask.nz) : null });
     m.position.x = lk.x; m.position.z = lk.z; return m;
   });
   return {

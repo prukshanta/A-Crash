@@ -2,6 +2,7 @@
 // Every animal is ONE draw call: legs / head / trunk / tail / ears are animated in the vertex shader from a per-vertex rig attribute.
 import * as THREE from 'three';
 import { SPECIES } from './animal_geo.js';
+import { hitVolume } from './hitfill.js';
 import { makeMaterial } from './animal_mat.js';
 import { ANIMALS, CREATURES, lookOf } from './creatures/index.js';
 import { bind as bindModel, beginFrame as modelFrame } from './creatures/model_runtime.js';
@@ -42,11 +43,13 @@ export function makeAnimals(scene, ctx) {
     };
     mesh.scale.setScalar(a.scale);
     a.hp = a.max = HP[kind]; a.dead = false; a.deadT = 0; a.fall = 0; a.hurtT = 0; a.height = HEIGHT[kind];
+    // hit volumes: the hand-placed spheres from the creature file plus small ones that cover the legs, neck, tail ... (see hitfill.js)
+    const hv = hitVolume(sp, kind, HIT[kind]); a.bound = { y: hv.y * a.scale, r: hv.r * a.scale };
     a.hitSpheres = (o) => {
       const c = Math.cos(a.h), s = Math.sin(a.h), k = a.scale, fl = a.fall;
-      for (const [lx, ly, r, head] of HIT[kind]) {
+      for (const [lx, ly, r, head, lz = 0] of hv.list) {
         if (fl > 0.4) o.push([a.x + c * lx * k * (1 - fl) - s * ly * k * fl * 0.5, a.y + ly * k * (1 - fl) + r * k * 0.7, a.z + s * lx * k * (1 - fl) + c * ly * k * fl * 0.5, r * k, 0]);
-        else o.push([a.x + c * lx * k, a.y + ly * k, a.z + s * lx * k, r * k, head ? 1 : 0]);
+        else o.push([a.x + (c * lx - s * lz) * k, a.y + ly * k, a.z + (s * lx + c * lz) * k, r * k, head ? 1 : 0]);
       }
     };
     a.kx = 0; a.kz = 0; a.mass = MASS[kind] || 1;

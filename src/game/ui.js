@@ -1,5 +1,5 @@
 // HUD: compass, clock, minimap, big map, place names, toasts, pause-menu wiring.
-import { world, groundH, waterSurface, HALF, CELL, W, S, MAIN, DINO } from './world.js';
+import { world, groundH, waterSurface, inLakeBasin, HALF, CELL, W, S, MAIN, DINO } from './world.js';
 import { clamp, smoothstep } from './noise.js';
 
 const $ = (id) => document.getElementById(id);
@@ -16,7 +16,7 @@ export function buildMapImage() {
     for (let i = 0; i < W; i++) {
       const x = i * CELL - HALF, k = j * W + i, y = h[k];
       let water = y < 0, lv = 0;
-      for (const lk of lakes) { if (y < lk.L && Math.hypot(x - lk.x, z - lk.z) < lk.R * 1.7) { water = true; lv = lk.L; } }
+      for (const lk of lakes) { if (y < lk.L && Math.hypot(x - lk.x, z - lk.z) < lk.R * 1.7 && inLakeBasin(lk, x, z)) { water = true; lv = lk.L; } }
       wm[k] = water ? 1 : 0; wl[k] = lv;
     }
   }
@@ -127,7 +127,7 @@ const WHO = { think: { cls: 'th', n: '' }, nar: { cls: 'nr', n: '' }, sys: { cls
 
 export class UI {
   constructor(game) {
-    this.g = game; this.hud = $('hud'); this.toastEl = $('toast'); this.placeEl = $('place');
+    this.g = game; this.hud = $('hud'); this.toastEl = $('toast'); this.placeEl = $('place'); this.feedEl = $('feed');
     this.compass = $('compass').firstElementChild.getContext('2d');
     this.mini = $('mini').firstElementChild.getContext('2d');
     this.big = $('bigmap').firstElementChild;
@@ -214,6 +214,14 @@ export class UI {
     this.toastEl.classList.toggle('f', !!force);
     this.toastEl.textContent = msg; this.toastEl.classList.add('show'); clearTimeout(this.tToast);
     this.tToast = setTimeout(() => this.toastEl.classList.remove('show'), ms);
+  }
+  /** a line in the kill feed on the left of the screen: "You  ✕  Tiger" */
+  feed(who, what, kind = 'kill') {
+    const el = this.feedEl; if (!el) return;
+    const d = document.createElement('div'); d.className = 'f-' + kind;
+    const a = document.createElement('b'), i = document.createElement('i'), b = document.createElement('span'); a.textContent = who; b.textContent = what; d.append(a, i, b); el.appendChild(d);
+    while (el.children.length > 4) el.firstChild.remove();
+    setTimeout(() => d.classList.add('out'), 5200); setTimeout(() => d.remove(), 5900);
   }
   showPlace(name) {
     if (!this.full) return;
@@ -302,12 +310,20 @@ export class UI {
     c.textAlign = 'center'; c.textBaseline = 'middle';
     for (let a = -90; a <= 90; a += 5) {
       let deg = Math.round(bearing * 180 / Math.PI / 5) * 5 + a; const x = w / 2 + (deg - bearing * 180 / Math.PI) * ppd;
-      const dd = ((deg % 360) + 360) % 360, major = dd % 45 === 0;
-      c.strokeStyle = major ? 'rgba(255,255,255,.95)' : 'rgba(255,255,255,.5)'; c.lineWidth = major ? 3 : 2;
-      c.beginPath(); c.moveTo(x, 62); c.lineTo(x, major ? 48 : 54); c.stroke();
-      if (major) { c.fillStyle = dd % 90 === 0 ? '#f1c27d' : '#fff'; c.font = dd % 90 === 0 ? '700 34px system-ui' : '600 24px system-ui'; c.fillText(labels[dd], x, 24); }
-      else if (dd % 15 === 0) { c.fillStyle = 'rgba(255,255,255,.65)'; c.font = '600 20px system-ui'; c.fillText(String(dd), x, 24); }
+      const dd = ((deg % 360) + 360) % 360, major = dd % 45 === 0, fade = 1 - Math.pow(Math.abs(x - w / 2) / (ppd * 90), 3);
+      c.globalAlpha = Math.max(0.08, fade);
+      c.strokeStyle = major ? 'rgba(255,255,255,.95)' : 'rgba(255,255,255,.55)'; c.lineWidth = major ? 3 : 2;
+      c.beginPath(); c.moveTo(x, 64); c.lineTo(x, major ? 50 : 56); c.stroke();
+      if (major) { c.fillStyle = dd % 90 === 0 ? '#f1c27d' : '#fff'; c.font = dd % 90 === 0 ? '700 30px system-ui' : '600 22px system-ui'; c.fillText(labels[dd], x, 38); }
+      else if (dd % 15 === 0) { c.fillStyle = 'rgba(255,255,255,.7)'; c.font = '600 19px system-ui'; c.fillText(String(dd), x, 38); }
     }
+    c.globalAlpha = 1;
+    // the heading in a small tab at the centre, like a shooter's compass
+    { const deg = Math.round(bearing * 180 / Math.PI) % 360, bw = 84, bh = 26, bx = w / 2 - bw / 2;
+      c.shadowBlur = 0; c.fillStyle = 'rgba(8,14,12,.82)'; c.strokeStyle = 'rgba(255,255,255,.5)'; c.lineWidth = 2;
+      c.beginPath(); c.moveTo(bx, 1); c.lineTo(bx + bw, 1); c.lineTo(bx + bw, bh - 6); c.lineTo(w / 2 + 8, bh - 6); c.lineTo(w / 2, bh + 3); c.lineTo(w / 2 - 8, bh - 6); c.lineTo(bx, bh - 6); c.closePath(); c.fill(); c.stroke();
+      c.fillStyle = '#fff'; c.font = '700 19px system-ui'; c.fillText(String(deg).padStart(3, '0'), w / 2, 12); }
+    c.shadowBlur = 6;
     const qs = this.g.story && this.g.story.targets(), trk = this.g.story && this.g.story.tracked && this.g.story.tracked();
     for (const q of qs || []) {
       const p = this.g.player.pos, br = Math.atan2(q.x - p.x, -(q.z - p.z)) * 180 / Math.PI; let rel = br - bearing * 180 / Math.PI; rel = ((rel + 540) % 360) - 180;
@@ -325,7 +341,7 @@ export class UI {
     const span = this.span, k = sz / span, cs = Math.cos(yaw), sn = Math.sin(yaw), rim = cx - 4;
     const scr = (x, z) => { const dx = x - px, dz = z - pz; return [cx + k * (dx * cs - dz * sn), cx + k * (dx * sn + dz * cs)]; };
     c.save(); c.clearRect(0, 0, sz, sz);
-    c.beginPath(); c.arc(cx, cx, rim, 0, TAU); c.clip();
+    c.beginPath(); c.roundRect(4, 4, sz - 8, sz - 8, 18); c.clip();
     c.fillStyle = '#1d3a4a'; c.fillRect(0, 0, sz, sz);
     c.save(); c.translate(cx, cx); c.rotate(yaw); c.scale(k, k); c.translate(-px, -pz);
     c.imageSmoothingEnabled = true; c.drawImage(this.mapImg, -HALF, -HALF, S, S); c.restore();
@@ -336,14 +352,14 @@ export class UI {
     c.setLineDash([]);
     // where you are looking
     { const gr = c.createRadialGradient(cx, cx, 0, cx, cx, rim); gr.addColorStop(0, 'rgba(255,255,255,.4)'); gr.addColorStop(1, 'rgba(255,255,255,0)'); c.fillStyle = gr; c.beginPath(); c.moveTo(cx, cx); c.arc(cx, cx, rim, -Math.PI / 2 - 0.62, -Math.PI / 2 + 0.62); c.closePath(); c.fill(); }
-    const place = (x, y) => { const dx = x - cx, dy = y - cx, d = Math.hypot(dx, dy), lim = rim - 24; if (d <= lim) return [x, y, false, 0]; const a = Math.atan2(dy, dx); return [cx + Math.cos(a) * lim, cx + Math.sin(a) * lim, true, a]; };
+    const place = (x, y) => { const dx = x - cx, dy = y - cx, m = Math.max(Math.abs(dx), Math.abs(dy)), lim = cx - 28; if (m <= lim) return [x, y, false, 0]; const q = lim / m; return [cx + dx * q, cx + dy * q, true, Math.atan2(dy, dx)]; };
     const diamond = (x, y, r, col) => { c.fillStyle = col; c.strokeStyle = '#fff'; c.lineWidth = 3; c.beginPath(); c.moveTo(x, y - r); c.lineTo(x + r * 0.78, y); c.lineTo(x, y + r); c.lineTo(x - r * 0.78, y); c.closePath(); c.fill(); c.stroke(); };
     const chevron = (x, y, a, col) => { c.save(); c.translate(x, y); c.rotate(a); c.fillStyle = col; c.strokeStyle = '#000a'; c.lineWidth = 2; c.beginPath(); c.moveTo(20, 0); c.lineTo(9, -9); c.lineTo(9, 9); c.closePath(); c.fill(); c.stroke(); c.restore(); };
     const quests = []; let tracked = null;
     for (const m of this.markers(false)) {
       const [x, y] = scr(m.p.x, m.p.z);
       if (m.quest) { if (m.tracked) tracked = { m, x, y }; else quests.push({ m, x, y }); continue; }
-      if (Math.hypot(x - cx, y - cx) > rim - 16) continue;           // landmarks only when inside the dial
+      if (Math.max(Math.abs(x - cx), Math.abs(y - cx)) > rim - 16) continue;           // landmarks only when inside the frame
       badge(c, m.veh ? (m.vk === 'bike' ? 'bike' : 'car') : m.k, x, y, m.veh ? 13 : 16, m.c, false);
     }
     if (tracked) {          // dotted line from you to the goal
@@ -368,7 +384,7 @@ export class UI {
       c.font = '700 ' + fs + 'px system-ui'; c.lineWidth = 5; c.strokeStyle = 'rgba(0,0,0,.8)'; c.strokeText(l, x, y); c.fillStyle = col; c.globalAlpha = l === 'N' ? 1 : 0.7; c.fillText(l, x, y); c.globalAlpha = 1;
     });
     c.restore();
-    c.save(); c.lineWidth = 7; c.strokeStyle = 'rgba(10,16,12,.94)'; c.beginPath(); c.arc(cx, cx, cx - 3.5, 0, TAU); c.stroke(); c.lineWidth = 2; c.strokeStyle = 'rgba(243,228,190,.6)'; c.beginPath(); c.arc(cx, cx, cx - 8, 0, TAU); c.stroke(); c.restore();
+    c.save(); c.lineWidth = 8; c.strokeStyle = 'rgba(10,16,12,.94)'; c.beginPath(); c.roundRect(4, 4, sz - 8, sz - 8, 18); c.stroke(); c.lineWidth = 2; c.strokeStyle = 'rgba(243,228,190,.6)'; c.beginPath(); c.roundRect(9, 9, sz - 18, sz - 18, 14); c.stroke(); c.restore();
     const alt = Math.max(0, player.pos.y - player.eye);
     $('miniInfo').textContent = `${Math.round(alt)} m  ·  ${Math.round(player.speed * 3.6)} km/h`;
   }
